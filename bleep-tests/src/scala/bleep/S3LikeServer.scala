@@ -18,6 +18,15 @@ final class S3LikeServer(bucket: String) {
 
   private val store = new ConcurrentHashMap[String, Array[Byte]]()
 
+  /** Every raw (still percent-encoded) request path seen, in order. Lets tests assert on the exact bytes [[S3Client]] put on the wire — e.g. that a `+` in a
+    * key was sent as `%2B`, not as a literal `+` — which the decoded [[keys]]/[[get]] view can't show, since decoding is exactly what collapses that
+    * distinction away.
+    */
+  private val rawPathsSeen = new java.util.concurrent.ConcurrentLinkedQueue[String]()
+
+  /** Snapshot of every raw request path seen so far, in order received. */
+  def rawPaths: List[String] = rawPathsSeen.asScala.toList
+
   private val server: HttpServer = {
     val s = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
     s.createContext("/", new BucketHandler)
@@ -43,9 +52,14 @@ final class S3LikeServer(bucket: String) {
   private final class BucketHandler extends HttpHandler {
     override def handle(exchange: HttpExchange): Unit =
       try {
-        val rawPath = exchange.getRequestURI.getRawPath.stripPrefix("/")
-        val key = rawPath.stripPrefix(s"$bucket/")
-        if (rawPath == key) {
+        rawPathsSeen.add(exchange.getRequestURI.getRawPath): Unit
+
+        // Decoded (not raw) path: real S3 stores objects under the logical, decoded key — e.g. a key containing a literal `+` arrives on the wire as
+        // `%2B` (see S3Client.encodePathSegment) and must compare equal to the same logical key on a later request, decoded the same way. `URI#getPath`
+        // performs exactly this decoding (unlike `URLDecoder`, it does NOT fold a raw `+` into a space — there shouldn't be one on the wire to begin with).
+        val path = exchange.getRequestURI.getPath.stripPrefix("/")
+        val key = path.stripPrefix(s"$bucket/")
+        if (path == key) {
           // Path didn't begin with our bucket — refuse so misconfigurations surface immediately.
           exchange.sendResponseHeaders(404, -1)
           return

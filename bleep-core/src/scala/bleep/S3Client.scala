@@ -58,8 +58,34 @@ class S3Client(
     }
   }
 
-  private def objectUri(key: String): URI =
-    endpoint.resolve(s"/$bucket/$key")
+  /** Builds the request URI from `key`, percent-encoding each `/`-separated segment (bucket included) individually and rejoining with literal `/`.
+    *
+    * This must NOT be done by handing `/$bucket/$key` to [[URI.resolve]] and letting `java.net.URI`'s own parser decide what needs escaping: `+` is a legal,
+    * unescaped character in a URI path per RFC 3986 (it's in `sub-delims`), so Java leaves it as a literal `+` — but AWS's SigV4 canonicalization does not
+    * treat a raw `+` in the path the same way on the way back out (see [[signedRequest]]'s `path`), so a key containing `+` signs correctly only by accident.
+    * Encoding every non-unreserved byte ourselves, including `+` (-> `%2B`) and space (-> `%20`), makes the path we sign and the path we send on the wire
+    * identical and unambiguous to both sides — this is also exactly what [[signedRequest]] reads back via `uri.getRawPath` to build the canonical request.
+    */
+  private def objectUri(key: String): URI = {
+    val encodedBucket = encodePathSegment(bucket)
+    val encodedKey = key.split("/", -1).map(encodePathSegment).mkString("/")
+    endpoint.resolve(s"/$encodedBucket/$encodedKey")
+  }
+
+  /** Percent-encodes one path segment per the AWS SigV4 canonical-URI rules: unreserved characters (`A-Za-z0-9-._~`) pass through, everything else — including
+    * `+` and space — becomes an uppercase `%XX` escape of its UTF-8 bytes. Never call this on a string that contains `/`: that must stay a literal separator,
+    * which is why [[objectUri]] splits on `/` before encoding each piece.
+    */
+  private def encodePathSegment(segment: String): String =
+    segment
+      .getBytes(StandardCharsets.UTF_8)
+      .map { byte =>
+        val b = byte & 0xff
+        val c = b.toChar
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~') c.toString
+        else "%%%02X".format(b)
+      }
+      .mkString
 
   // ============================================================================
   // AWS Signature V4

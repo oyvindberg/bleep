@@ -188,4 +188,71 @@ class RemoteCacheIT extends IntegrationTestHarness {
       succeed
     }
   }
+
+  // Regression test for #719: a `+` in a project name ended up as a literal `+` in the S3 object-key path, which signed correctly (java.net.URI leaves `+`
+  // unescaped, and the client both signs and sends that same unescaped path) but AWS's own SigV4 canonicalization of the path it received did not agree,
+  // so the real service rejected the PUT with `SignatureDoesNotMatch`. S3LikeServer doesn't verify signatures, so it can't reproduce the 403 itself — but it
+  // can and does verify the one thing under bleep's control: that `S3Client` puts `%2B` on the wire, never a raw `+`, and that the same encoded path is used
+  // consistently across PUT, HEAD and GET so a decoded round-trip (push, push again, pull into a clean checkout) behaves exactly as it would without the `+`.
+  integrationTest("remote cache: project name containing '+' round-trips through correctly percent-encoded S3 keys") { ws =>
+    S3LikeServer.withServer("test-bucket") { server =>
+      ws.yaml(
+        s"""remote-cache:
+           |  uri: ${server.baseUri}/cache-prefix
+           |  region: us-east-1
+           |
+           |projects:
+           |  probe+test:
+           |    platform:
+           |      name: jvm
+           |    scala:
+           |      version: 3.3.3
+           |""".stripMargin
+      )
+      ws.file("probe+test/src/scala/Probe.scala", "object Probe")
+
+      val (started, _, _) = ws.start()
+      val probe = model.CrossProjectName(model.ProjectName("probe+test"), None)
+      ws.compileAll()
+
+      val projectPaths = started.projectPaths(probe)
+      val classFile = projectPaths.classes.resolve("Probe.class")
+      assert(Files.exists(classFile), s"compile should have produced $classFile")
+
+      // === FIRST PUSH (PUT) ===
+      RemoteCache.Push(projects = Array.empty, force = false, allowUnsafeSeeded = false).run(started).fold(e => fail(s"push failed: ${e.getMessage}"), identity)
+      assert(server.size == 1, s"expected 1 cached object, got ${server.keys}")
+
+      val cacheKey = server.keys.head
+      assert(cacheKey.startsWith("cache-prefix/probe+test/"), s"stored key should contain the decoded literal '+', got: $cacheKey")
+
+      // The wire path must carry the project name's '+' as '%2B', never as a raw '+' — that's the actual bug: a raw '+' signs consistently with itself
+      // locally, but not with AWS S3's own canonicalization of what it received.
+      val putPaths = server.rawPaths
+      assert(putPaths.nonEmpty, "expected at least one request")
+      assert(putPaths.forall(p => !p.contains("probe+test")), s"raw wire path must not contain a literal '+' in the project name, got: $putPaths")
+      assert(putPaths.exists(_.contains("probe%2Btest")), s"raw wire path must contain the project name's '+' as '%2B', got: $putPaths")
+
+      // === SECOND PUSH: must HEAD the same encoded key and find it already cached, not re-PUT ===
+      RemoteCache
+        .Push(projects = Array.empty, force = false, allowUnsafeSeeded = false)
+        .run(started)
+        .fold(e => fail(s"second push failed: ${e.getMessage}"), identity)
+      assert(server.keys == List(cacheKey), s"second push should not have written a new key, got ${server.keys}")
+
+      // === WIPE LOCAL (simulate a clean checkout) ===
+      val originalBytes = Files.readAllBytes(classFile)
+      FileUtils.deleteDirectory(projectPaths.targetDir)
+      assert(!Files.exists(classFile), "wipe should have removed local classes")
+
+      // === PULL (HEAD + GET) ===
+      RemoteCache.Pull(projects = Array.empty, unsafeSeedRef = None).run(started).fold(e => fail(s"pull failed: ${e.getMessage}"), identity)
+      assert(Files.exists(classFile), s"pull should have restored $classFile")
+
+      // Restored bytes must match what the compiler produced originally — not merely "a file exists at that path".
+      val restored = Files.readAllBytes(classFile)
+      assert(restored.sameElements(originalBytes), "restored class file bytes must match the originally compiled bytes")
+      succeed
+    }
+  }
 }
