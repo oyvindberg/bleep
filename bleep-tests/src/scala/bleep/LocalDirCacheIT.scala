@@ -106,6 +106,69 @@ class LocalDirCacheIT extends IntegrationTestHarness {
     } finally FileUtils.deleteDirectory(cacheDir)
   }
 
+  /** Regression test for #718: Scala encodes every character that isn't a legal JVM identifier char as `$uXXXX` (a space becomes `$u0020`), so a
+    * backtick-quoted identifier with a few spaces in it produces a `.class` basename that blows past ustar's 100-byte name field, with no `/` in it to split
+    * on. `TarGz.writeTarEntry` used to throw `IllegalArgumentException: Path too long for tar` packing this; it now falls back to a POSIX PAX extended header,
+    * which the reader must also understand. This pushes the project to a file-backed cache and pulls it into a wiped-out local state, then checks both the
+    * restored filename and the class bytes match the original -- a round-trip through the exact write/read path the bug lived in.
+    */
+  integrationTest("local dir cache: a class basename over 100 bytes round-trips through a PAX extended header") { ws =>
+    val cacheDir = Files.createTempDirectory("bleep-local-cache-pax-")
+    try {
+      ws.yaml(
+        s"""remote-cache:
+           |  uri: ${cacheDir.toUri}
+           |
+           |projects:
+           |  probe:
+           |    platform:
+           |      name: jvm
+           |    scala:
+           |      version: 3.3.3
+           |""".stripMargin
+      )
+      ws.file(
+        "probe/src/scala/Example.scala",
+        """object Example {
+          |  object `a b c d e f g h i j k l m n o p`
+          |}
+          |""".stripMargin
+      )
+
+      val (started, _, _) = ws.start()
+      val probe = model.CrossProjectName(model.ProjectName("probe"), None)
+      ws.compileAll()
+
+      val projectPaths = started.projectPaths(probe)
+      val classesDir = projectPaths.classes
+
+      val longClassFile = scala.util
+        .Using(Files.walk(classesDir)) { stream =>
+          stream.toScala(List).filter(p => Files.isRegularFile(p) && p.getFileName.toString.getBytes("UTF-8").length > 100).sorted
+        }
+        .getOrElse(Nil)
+        .headOption
+        .getOrElse(fail(s"expected a compiled class file with a basename over 100 bytes under $classesDir"))
+
+      val relPath = classesDir.relativize(longClassFile)
+      val originalBytes = Files.readAllBytes(longClassFile)
+
+      // === PUSH ===
+      RemoteCache.Push(projects = Array.empty, force = false, allowUnsafeSeeded = false).run(started).fold(e => fail(s"push failed: ${e.getMessage}"), identity)
+
+      // === WIPE LOCAL, PULL ===
+      FileUtils.deleteDirectory(projectPaths.targetDir)
+      assert(!Files.exists(longClassFile), "wipe should have removed local classes")
+
+      RemoteCache.Pull(projects = Array.empty, unsafeSeedRef = None).run(started).fold(e => fail(s"pull failed: ${e.getMessage}"), identity)
+
+      val restored = classesDir.resolve(relPath)
+      assert(Files.exists(restored), s"pull should have restored $restored with its original (mangled) filename, got contents of $classesDir")
+      assert(Files.readAllBytes(restored).sameElements(originalBytes), "restored class bytes must match the original exactly")
+      succeed
+    } finally FileUtils.deleteDirectory(cacheDir)
+  }
+
   /** `-c user.*`/`commit.gpgsign=false` so this doesn't depend on (or pollute) the machine's own git config — same trick as StampsIT/CiCommandIT. */
   private def git(root: Path, args: String*): String =
     scala.sys.process.Process("git" :: args.toList, root.toFile).!!.trim
