@@ -46,9 +46,6 @@ object BspProxy {
     val semanticDbVersion = initData.flatMap(_.hcursor.get[String]("semanticdbVersion").toOption).getOrElse(DefaultSemanticDbVersion)
     val javaSemanticdbVersion = initData.flatMap(_.hcursor.get[String]("javaSemanticdbVersion").toOption)
 
-    val buildRewrites: List[bleep.rewrites.BuildRewrite] =
-      if (isIdeClient) List(new bleep.rewrites.semanticDb(semanticDbVersion)) else Nil
-
     // The variant names the output directory, so pick it explicitly rather than letting it be
     // derived from the rewrite list — that would produce a name the daemon has never used.
     val variant = if (isIdeClient) model.BuildVariant.BSP else model.BuildVariant.Normal
@@ -56,8 +53,23 @@ object BspProxy {
       buildPaths = BuildPaths(pre.buildPaths.cwd, pre.existingBuild.bleepYaml, variant, pre.buildPaths.wantedBleepVersion)
     )
 
+    // Re-read on every call: the project-selection file (written by `setup-ide`, watched by
+    // BleepFileWatching below) can change independently of bleep.yaml, so a reload must pick up
+    // whatever is on disk right now rather than whatever was selected when the proxy started.
+    def buildRewrites(): List[bleep.rewrites.BuildRewrite] = {
+      val semanticDbRewrite = if (isIdeClient) List(new bleep.rewrites.semanticDb(semanticDbVersion)) else Nil
+      val selectionRewrite = BspProjectSelection.load(bspPre.buildPaths) match {
+        case Right(Some(globs)) if globs.nonEmpty => List(bleep.rewrites.keepSelectedProjects(globs))
+        case Right(_)                             => Nil
+        case Left(err) =>
+          pre.logger.warn(s"Could not read project selection, showing all projects: ${err.getMessage}")
+          Nil
+      }
+      semanticDbRewrite ++ selectionRewrite
+    }
+
     val started = bootstrap
-      .from(bspPre, ResolveProjects.InMemory, buildRewrites, config, CoursierResolver.Factory.default)
+      .from(bspPre, ResolveProjects.InMemory, buildRewrites(), config, CoursierResolver.Factory.default)
       .orThrow
 
     pre.logger.info(
@@ -93,7 +105,7 @@ object BspProxy {
         val currentStarted = new java.util.concurrent.atomic.AtomicReference(started)
 
         def reloadAndPush(why: String): Unit =
-          currentStarted.get().reloadFromDisk(buildRewrites) match {
+          currentStarted.get().reloadFromDisk(buildRewrites()) match {
             case Left(ex) =>
               pre.logger.error(s"Build changed ($why) but could not be reloaded: ${ex.getMessage}", ex)
             case Right(None) =>
