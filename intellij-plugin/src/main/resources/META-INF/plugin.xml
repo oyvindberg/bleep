@@ -1,5 +1,5 @@
 <idea-plugin>
-    <id>build.bleep.intellij</id>
+    <id>build.bleep</id>
     <name>Bleep</name>
     <vendor email="oyvindberg@gmail.com" url="https://github.com/oyvindberg/bleep">oyvindberg</vendor>
 

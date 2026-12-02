@@ -214,7 +214,7 @@ class BleepToolWindowPanel(private val project: Project) : SimpleToolWindowPanel
     private val sourceGenPanel = JPanel(FlowLayout(FlowLayout.LEFT, 4, 4))
     private val projectTree: CheckboxTree
     private val rootNode = CheckedTreeNode("Projects")
-    private lateinit var treeWrapper: JPanel
+    private val treeWrapper: JPanel
     private val playButton = JButton("Sync").apply {
         icon = AllIcons.Actions.Refresh
         toolTipText = "Setup IDE / Reload BSP with selected projects"
