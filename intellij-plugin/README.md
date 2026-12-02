@@ -14,8 +14,8 @@ IntelliJ IDEA integration for the [Bleep](https://bleep.build) Java and Scala bu
 
 ### Prerequisites
 
-- JDK 21
-- IntelliJ IDEA (for testing)
+- JDK 25 (required by IntelliJ Platform 2026.3; Gradle 9.1+ is needed to run on it)
+- IntelliJ IDEA 2026.3+ (for testing)
 
 ### Build
 
@@ -92,4 +92,4 @@ src/main/kotlin/build/bleep/intellij/
 ## Dependencies
 
 - Requires: Scala plugin, YAML plugin
-- Target: IntelliJ IDEA 2024.3+
+- Target: IntelliJ IDEA 2026.3+ (build 263)
