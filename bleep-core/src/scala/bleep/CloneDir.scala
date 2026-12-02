@@ -34,7 +34,7 @@ object CloneDir {
     Files.createDirectories(to.getParent)
 
     strategy match {
-      case Strategy.MacCp   => cp(List("cp", "-Rc", from.toString, to.toString))
+      case Strategy.MacCp   => cp(List("/bin/cp", "-Rc", from.toString, to.toString))
       case Strategy.LinuxCp => cp(List("cp", "-a", "--reflink=auto", from.toString, to.toString))
       case Strategy.JvmCopy => jvmCopy(from, to)
     }

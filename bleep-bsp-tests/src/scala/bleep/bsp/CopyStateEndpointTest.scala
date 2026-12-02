@@ -305,4 +305,69 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
       errorMessage(f.copyState(inside, to)) should include("not a workspace root")
     }
   }
+
+  /** Regression test for a real bug (#725): a clone failing partway through left `to`'s `.bleep/projects` half-populated — whichever projects, sorted
+    * alphabetically, cloned before the one that failed. That tripped the "already has state" freshness check above on every subsequent attempt, forever, even
+    * though no attempt had ever actually succeeded. `handleCopyState` must wipe `toPaths.projectsDir` on any failure so a failed attempt leaves `to` exactly as
+    * fresh as it found it, and the ORIGINAL error (not a swallowed/replaced one) must still reach the caller.
+    */
+  test("a failed clone wipes the destination's projects dir so a retry is not permanently blocked") {
+    withServer { f =>
+      val from = workspace("proj-a", "proj-b")
+      val to = freshWorkspace()
+      val fromPaths = bleep.BuildPaths(from, bleep.BuildLoader.find(from), model.BuildVariant.Normal)
+      val toPaths = bleep.BuildPaths(to, bleep.BuildLoader.find(to), model.BuildVariant.Normal)
+      val projB = model.CrossProjectName.fromString("proj-b").get
+
+      // Freeze copy-state right before it reaches proj-b, by holding proj-b's `from`-side lock
+      // exclusively: copy-state's own Shared acquisition there (withFromLock) blocks, but only AFTER
+      // proj-a — alphabetically first — has already been cloned successfully. `to`'s project locks for
+      // BOTH projects are already held at this point too (acquired up front, before any clone — see
+      // `handleCopyState`'s doc comment), which is exactly the real bug's window: proj-a's destination is
+      // already genuinely populated, proj-b's is still just the lock's pre-created empty dir.
+      val (_, release) = ProjectLock
+        .acquire(
+          project = projB,
+          outputDir = fromPaths.variantBuildDir(projB).resolve("classes"),
+          mode = ProjectLock.LockMode.Exclusive,
+          timeout = scala.concurrent.duration.FiniteDuration(5, "seconds"),
+          onContention = () => ()
+        )
+        .allocated
+        .unsafeRunSync()
+
+      val error = new java.util.concurrent.atomic.AtomicReference[String](null)
+      val copyThread = new Thread(() => error.set(errorMessage(f.copyState(from, to))))
+      copyThread.start()
+
+      Thread.sleep(500)
+      withClue("setup check: copy-state must still be frozen trying to read `from`'s proj-b: ") {
+        error.get() shouldBe null
+      }
+
+      // Sabotage proj-b's destination WHILE copy-state is frozen there: make its pre-created (empty)
+      // classes dir non-empty, so CloneDir.clone's own "must not exist" check throws once copy-state is
+      // unblocked and actually reaches it.
+      val sabotagedClasses = toPaths.variantBuildDir(projB).resolve("classes")
+      Files.write(sabotagedClasses.resolve("pretend.class"), "not a real clone".getBytes(StandardCharsets.UTF_8))
+
+      release.unsafeRunSync() // let copy-state proceed into the sabotaged proj-b
+      copyThread.join(30000)
+
+      withClue("setup check: the sabotaged clone must actually fail, not silently succeed: ") {
+        error.get() should include("already exists")
+      }
+
+      withClue(
+        "LOAD-BEARING: a failed copy-state must not leave proj-a's already-cloned state, or the sabotaged proj-b dir, sitting under `to`'s projects dir — " +
+          "otherwise every later copy-state attempt trips the \"already has state\" freshness check forever, even though no attempt ever succeeded: "
+      ) {
+        Files.exists(toPaths.projectsDir) shouldBe false
+      }
+
+      withClue("retrying after the cleanup must succeed exactly as if the failed attempt had never happened: ") {
+        result(f.copyState(from, to)).projects shouldBe List("proj-a", "proj-b")
+      }
+    }
+  }
 }

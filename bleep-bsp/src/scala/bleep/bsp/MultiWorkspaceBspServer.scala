@@ -839,6 +839,14 @@ class MultiWorkspaceBspServer(
               )
             }
         }
+        // A failure partway through phase one (e.g. the clone subprocess for one project dying) otherwise leaves
+        // `toPaths.projectsDir` populated with whatever got cloned before the error — an empty or half-filled
+        // `builds/normal` for the project that failed, fully-cloned state for whichever ran before it. That trips
+        // the `Files.exists(toPaths.projectsDir)` freshness check above on every retry, permanently, even though
+        // the attempt that created it never succeeded. Wipe it on any error so a failed copy-state leaves `to`
+        // exactly as fresh as it found it; the original failure still propagates unchanged — this is cleanup, not
+        // a fallback.
+        .onError { case _ => IO.blocking(bleep.internal.FileUtils.deleteDirectory(toPaths.projectsDir)) }
         .map { case (copied, bytes) =>
           CopyStateResponse(projects = copied.reverse, durationMs = System.currentTimeMillis() - startMs, bytesCopied = bytes)
         }
