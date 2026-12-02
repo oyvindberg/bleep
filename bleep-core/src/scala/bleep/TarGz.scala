@@ -59,27 +59,43 @@ object TarGz {
       val headerBuf = new Array[Byte](512)
 
       var done = false
+      // Set by a preceding PAX extended header ('x') entry; consumed by the regular entry that follows it. PAX is how
+      // we represent a path that doesn't fit the ustar name field (see writeTarEntry) -- it's always a header of its
+      // own, immediately before the entry it describes.
+      var paxPath: Option[String] = None
       while (!done) {
         val bytesRead = readFully(gzIn, headerBuf)
         if (bytesRead < 512 || isZeroBlock(headerBuf)) {
           done = true
         } else {
-          val namePart = extractString(headerBuf, 0, 100)
-          val prefix = extractString(headerBuf, 345, 155)
-          val name = if (prefix.nonEmpty) s"$prefix/$namePart" else namePart
+          val typeFlag = headerBuf(156)
           val size = extractOctal(headerBuf, 124, 12)
 
-          if (name.nonEmpty && size >= 0) {
-            val content = new Array[Byte](size.toInt)
-            readFully(gzIn, content): Unit
-
-            // Skip padding to 512-byte boundary
+          if (typeFlag == 'x'.toByte) {
+            val data = new Array[Byte](size.toInt)
+            readFully(gzIn, data): Unit
             val padding = (512 - (size % 512).toInt) % 512
             if (padding > 0) gzIn.skipNBytes(padding)
+            paxPath = parsePaxRecords(data).get("path")
+          } else {
+            val namePart = extractString(headerBuf, 0, 100)
+            val prefix = extractString(headerBuf, 345, 155)
+            val ustarName = if (prefix.nonEmpty) s"$prefix/$namePart" else namePart
+            val name = paxPath.getOrElse(ustarName)
+            paxPath = None
 
-            val targetFile = entryPath(tmpDir, name)
-            Files.createDirectories(targetFile.getParent)
-            Files.write(targetFile, content): Unit
+            if (name.nonEmpty && size >= 0) {
+              val content = new Array[Byte](size.toInt)
+              readFully(gzIn, content): Unit
+
+              // Skip padding to 512-byte boundary
+              val padding = (512 - (size % 512).toInt) % 512
+              if (padding > 0) gzIn.skipNBytes(padding)
+
+              val targetFile = entryPath(tmpDir, name)
+              Files.createDirectories(targetFile.getParent)
+              Files.write(targetFile, content): Unit
+            }
           }
         }
       }
@@ -122,23 +138,31 @@ object TarGz {
   // Tar format helpers (POSIX ustar subset)
   // ============================================================================
 
+  /** Writes one logical entry. The classic ustar header has only a 100-byte name field (plus a 155-byte prefix field that a reader may splice in front of it,
+    * which we still read for old archives but no longer write). Scala encodes any character that isn't a legal JVM identifier char as `$uXXXX` -- a single
+    * space becomes `$u0020` -- so a backtick-quoted identifier with a few spaces in it produces a `.class` basename well past 100 bytes, with no `/` in it to
+    * split on. POSIX pax works around exactly this: a `path` value of any length, carried in an extended header (`typeFlag == 'x'`) that precedes the entry it
+    * applies to. We only ever pay for it when needed: anything that already fits the plain field is written exactly as before, so this doesn't touch the format
+    * of a single entry already sitting in someone's cache.
+    */
   private def writeTarEntry(out: java.io.OutputStream, name: String, content: Array[Byte]): Unit = {
-    val header = new Array[Byte](512)
     val nameBytes = name.getBytes("UTF-8")
-
     if (nameBytes.length <= 100) {
-      System.arraycopy(nameBytes, 0, header, 0, nameBytes.length)
+      writeTarBlock(out, nameBytes, '0'.toByte, content)
     } else {
-      // POSIX ustar: split into prefix (offset 345, 155 bytes) + name (offset 0, 100 bytes)
-      // Split at the last '/' that keeps name <= 100 bytes
-      val splitIdx = name.lastIndexOf('/', math.min(name.length, 100) - 1)
-      if (splitIdx <= 0 || splitIdx > 155 || name.length - splitIdx - 1 > 100)
-        throw new IllegalArgumentException(s"Path too long for tar: $name (${name.length} chars)")
-      val prefix = name.substring(0, splitIdx)
-      val suffix = name.substring(splitIdx + 1)
-      System.arraycopy(suffix.getBytes("UTF-8"), 0, header, 0, suffix.length)
-      System.arraycopy(prefix.getBytes("UTF-8"), 0, header, 345, prefix.length)
+      val paxData = paxRecord("path", name).getBytes("UTF-8")
+      writeTarBlock(out, "PaxHeader".getBytes("UTF-8"), 'x'.toByte, paxData)
+      // The real name field is unused by our own reader (it applies the preceding PAX path instead), but keep it a
+      // valid 100-byte prefix of the real name for tools that don't understand PAX.
+      writeTarBlock(out, nameBytes.take(100), '0'.toByte, content)
     }
+  }
+
+  /** One 512-byte ustar header followed by its content, padded to the next 512-byte boundary. `nameBytes` must already be at most 100 bytes.
+    */
+  private def writeTarBlock(out: java.io.OutputStream, nameBytes: Array[Byte], typeFlag: Byte, content: Array[Byte]): Unit = {
+    val header = new Array[Byte](512)
+    System.arraycopy(nameBytes, 0, header, 0, nameBytes.length)
 
     // File mode: 0644
     writeOctal(header, 100, 8, 0x1a4)
@@ -149,8 +173,8 @@ object TarGz {
     writeOctal(header, 124, 12, content.length.toLong)
     // Mtime: 0 (reproducible)
     writeOctal(header, 136, 12, 0)
-    // Type: regular file
-    header(156) = '0'.toByte
+    // Type
+    header(156) = typeFlag
     // USTAR magic
     "ustar\u0000".getBytes("UTF-8").copyToArray(header, 257): Unit
     // USTAR version
@@ -168,6 +192,41 @@ object TarGz {
     // Pad to 512-byte boundary
     val padding = (512 - (content.length % 512)) % 512
     if (padding > 0) out.write(new Array[Byte](padding))
+  }
+
+  /** One PAX extended-header record: `"<len> <key>=<value>\n"`, where `<len>` is the length of the whole record, including its own digits. The length depends
+    * on its own digit count, so compute it to a fixed point.
+    */
+  private def paxRecord(key: String, value: String): String = {
+    val suffix = s" $key=$value\n"
+    var length = suffix.length
+    var prev = -1
+    while (length != prev) {
+      prev = length
+      length = prev.toString.length + suffix.length
+    }
+    s"$length$suffix"
+  }
+
+  /** Parses the body of a PAX extended header ('x' typeFlag) into its key/value records. */
+  private def parsePaxRecords(data: Array[Byte]): Map[String, String] = {
+    val s = new String(data, "UTF-8")
+    val records = scala.collection.mutable.Map.empty[String, String]
+    var idx = 0
+    while (idx < s.length) {
+      val spaceIdx = s.indexOf(' ', idx)
+      if (spaceIdx < 0) idx = s.length
+      else {
+        val len = s.substring(idx, spaceIdx).toInt
+        val recordEnd = idx + len
+        val eqIdx = s.indexOf('=', spaceIdx)
+        val key = s.substring(spaceIdx + 1, eqIdx)
+        val value = s.substring(eqIdx + 1, recordEnd - 1) // drop trailing '\n'
+        records(key) = value
+        idx = recordEnd
+      }
+    }
+    records.toMap
   }
 
   private def writeOctal(buf: Array[Byte], offset: Int, length: Int, value: Long): Unit = {
