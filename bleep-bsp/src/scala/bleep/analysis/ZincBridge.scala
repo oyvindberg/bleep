@@ -339,7 +339,9 @@ object ZincBridge {
             // The dependency recompiled. That moves the mtime whether or not the analysis actually
             // changed, and a reproducible analysis format means "recompiled to the same thing" is
             // common. Compare the bytes before making zinc work it out.
-            if (expected.contentHash == 0L || NoopManifestStore.hashContent(depAnalysisFile) != expected.contentHash)
+            // `hashContent` returning `None` (the dependency's analysis vanishing mid-read, concurrently replaced by its own recompile's atomic rename) is
+            // treated the same as a real mismatch: decline the fast path, don't risk trusting a value that couldn't actually be determined.
+            if (expected.contentHash == 0L || !NoopManifestStore.hashContent(depAnalysisFile).contains(expected.contentHash))
               return Left(s"dependency analysis content changed: $depAnalysisFile")
       }
     }
@@ -512,7 +514,7 @@ object ZincBridge {
     * rewrites the manifest with a hash.
     */
   private def contentUnchanged(path: Path, expected: FileStatEntry): Boolean =
-    expected.contentHash != 0L && NoopManifestStore.hashContent(path) == expected.contentHash
+    expected.contentHash != 0L && NoopManifestStore.hashContent(path).contains(expected.contentHash)
 
   private def computeOptionsHash(language: ProjectLanguage.ScalaJava, ecjVersion: Option[String], determinants: OutputDeterminants, buildDir: Path): Long =
     NoopManifestStore.computeOptionsHash(language, ecjVersion, determinants, buildDir)
