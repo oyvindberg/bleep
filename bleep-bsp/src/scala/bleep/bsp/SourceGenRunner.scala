@@ -4,13 +4,13 @@ import bleep.*
 import bleep.bsp.protocol.KillReason
 import bleep.internal.jvmRunCommand
 import bleep.model.{CrossProjectName, ScriptDef}
-import cats.effect.{Deferred, IO}
+import cats.effect.{Deferred, IO, Resource}
+import cats.syntax.all.*
 
-import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.{FileVisitResult, Files, Path, SimpleFileVisitor}
-import java.time.Instant
+import java.nio.file.{Files, Path}
 import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
+import scala.concurrent.duration.DurationInt
 
 /** Runs sourcegen scripts before compilation.
   *
@@ -18,9 +18,12 @@ import scala.collection.mutable
   *   - Detects which projects have sourcegen scripts
   *   - Compiles script projects (and their dependencies)
   *   - Runs scripts to generate sources
-  *   - Uses timestamp-based invalidation (like DoSourceGen in bleep-core)
+  *   - Decides staleness via content digest, never mtime — see [[SourcegenState]]
   */
 object SourceGenRunner {
+
+  /** Lock-wait timeout for [[SourcegenLock]], same value as every other lock in this surface (D9) — see `MultiWorkspaceBspServer.lockTimeout`. */
+  private val lockTimeout = 5.minutes
 
   /** Lines every JVM may print to stderr that say nothing about why a script failed.
     *
@@ -160,112 +163,38 @@ object SourceGenRunner {
     allDeps
   }
 
-  /** Check if a script needs to run based on timestamp comparison.
+  /** The digest-always staleness decision (D2): for each of `forProjects`, compares the generator's current [[GeneratorDigest]] (via `digests`, scoped to
+    * `script.project`'s own transitive dependency closure plus `script`'s declared `inputs`/`sourceGlobs` — never the rest of the build) against the
+    * `.bleep/projects/.../sourcegen-state` record, and confirms the declared output is actually present on disk. See [[SourcegenState]].
     *
-    * A script needs to run if:
-    *   - Any output directory doesn't exist
-    *   - Any input file is newer than the most recent output
-    *
-    * @param started
-    *   the loaded build
-    * @param script
-    *   the script to check
-    * @param forProjects
-    *   projects that use this script
-    * @return
-    *   projects that need regeneration
+    * Returns every project found [[SourcegenState.Stale]] for any reason. A [[DigestError.FileVanished]] while hashing aborts the whole check: a vanished file
+    * means the comparison cannot be trusted for ANY of `forProjects` in this request (D4 — the caller decides what this means, rather than it falling through a
+    * generic error channel; here it means "don't guess, report and let the next request retry").
     */
-  def projectsNeedingRegeneration(
-      started: Started,
-      script: ScriptDef.Main,
-      forProjects: Set[CrossProjectName]
-  ): Set[CrossProjectName] = {
-    // Get input files: script project sources + dependencies
-    val scriptProjectWithDeps = started.build.transitiveDependenciesFor(script.project).keySet + script.project
-    val scriptInputPaths: Array[Path] = (scriptProjectWithDeps.flatMap { projectName =>
-      val paths = started.projectPaths(projectName)
-      paths.sourcesDirs.all(Usage.Input) ++ paths.resourcesDirs.all(Usage.Input)
-    } ++ script.inputs.values.map(started.projectPaths(_).classes)).toArray
-
-    projectsNeedingRegeneration(script, forProjects, scriptInputPaths, started.projectPaths)
-  }
-
-  /** The staleness decision itself, taking the paths rather than a whole loaded build so it can be tested.
-    *
-    * The input set is per-consumer, not global: the script project's own sources are shared by every consumer, but the directories a consumer declares under
-    * `sourceGlobs` belong to that consumer alone and resolve against its folder. Two projects sharing one generator can therefore disagree about whether it is
-    * stale, and only the stale one gets regenerated.
-    *
-    * A consumer with no inputs at all — no script sources, no declared directories — is skipped rather than run, which is the behaviour this had before
-    * `sourceGlobs` was folded in.
-    */
-  private[bsp] def projectsNeedingRegeneration(
+  private[bsp] def staleConsumers(
+      buildPaths: BuildPaths,
+      digests: Digests,
       script: ScriptDef.Main,
       forProjects: Set[CrossProjectName],
-      scriptInputPaths: Array[Path],
       pathsFor: CrossProjectName => ProjectPaths
-  ): Set[CrossProjectName] = {
-    val mostRecentScriptInput = mostRecentFile(scriptInputPaths)
-
-    forProjects.filter { projectName =>
-      val projectPaths = pathsFor(projectName)
-
-      val mostRecentDeclaredInput = mostRecentFile(ProjectInputs.declaredSourcegenInputs(script, projectPaths).toArray)
-
-      val mostRecentInput = (mostRecentScriptInput, mostRecentDeclaredInput) match {
-        case (Some(a), Some(b)) => Some(if (a.isAfter(b)) a else b)
-        case (some, None)       => some
-        case (None, some)       => some
-      }
-
-      mostRecentInput match {
-        case None =>
-          // No input files found - skip
-          false
-
-        case Some(inputTime) =>
-          val outputPaths = Array(
-            projectPaths.sourcesDirs.generated.get(script),
-            projectPaths.resourcesDirs.generated.get(script)
-          ).flatten
-
-          mostRecentFile(outputPaths) match {
-            case None =>
-              // Output doesn't exist - need to run
-              true
-            case Some(outputTime) =>
-              // Input newer than output - need to run
-              outputTime.isBefore(inputTime)
-          }
-      }
-    }
-  }
-
-  /** Newest `lastModifiedTime` across the given paths (recursing into directories).
-    *
-    * Streams via `Files.walkFileTree` rather than materializing an `Array[Path]` then mapping — for a source dir with 50k files that saves the path list +
-    * intermediate Java/Scala iterator wrappers + the redundant `Files.getLastModifiedTime` call (the visitor already has the BasicFileAttributes from the OS
-    * stat). Also avoids `Files.walk`'s `Stream` (no `Using` block needed; FileVisitor doesn't hold any FDs across calls).
-    */
-  private def mostRecentFile(paths: Array[Path]): Option[Instant] = {
-    var best: Instant = null
-    def offer(t: Instant): Unit = if (best == null || t.isAfter(best)) best = t
-
-    val visitor = new SimpleFileVisitor[Path] {
-      override def visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult = {
-        if (attrs.isRegularFile) offer(attrs.lastModifiedTime.toInstant)
-        FileVisitResult.CONTINUE
+  ): Either[DigestError, Set[CrossProjectName]] =
+    forProjects.toList.foldLeft[Either[DigestError, Set[CrossProjectName]]](Right(Set.empty)) { (acc, p) =>
+      acc.flatMap { stale =>
+        SourcegenState.read(buildPaths, pathsFor(p), digests, SourcegenRef(p, script)).map {
+          case _: SourcegenState.Fresh => stale
+          case _: SourcegenState.Stale => stale + p
+        }
       }
     }
 
-    paths.foreach { p =>
-      if (Files.exists(p)) {
-        if (Files.isDirectory(p)) Files.walkFileTree(p, visitor): Unit
-        else offer(Files.getLastModifiedTime(p).toInstant)
-      }
-    }
-    Option(best)
-  }
+  /** [[staleConsumers]], resolving paths through `started` — the entry point every production caller uses. */
+  def projectsNeedingRegeneration(
+      started: Started,
+      digests: Digests,
+      script: ScriptDef.Main,
+      forProjects: Set[CrossProjectName]
+  ): Either[DigestError, Set[CrossProjectName]] =
+    staleConsumers(started.buildPaths, digests, script, forProjects, started.projectPaths)
 
   /** Run sourcegen scripts.
     *
@@ -276,6 +205,8 @@ object SourceGenRunner {
     *
     * @param started
     *   the loaded build
+    * @param digests
+    *   one [[Digests]] instance for this whole request — see its class doc for why it must be shared, not rebuilt per script
     * @param scripts
     *   scripts to run and their target projects
     * @param compileProjects
@@ -289,6 +220,7 @@ object SourceGenRunner {
     */
   def runScripts(
       started: Started,
+      digests: Digests,
       scripts: Map[ScriptDef.Main, Set[CrossProjectName]],
       compileProjects: Set[CrossProjectName] => IO[Boolean],
       killSignal: Deferred[IO, KillReason],
@@ -298,46 +230,52 @@ object SourceGenRunner {
       IO.pure(SourceGenResult(0, 0, Nil))
     } else {
       // Filter to scripts that need to run
-      val scriptsNeedingRun = scripts.flatMap { case (script, forProjects) =>
-        val projectsNeedingRegen = projectsNeedingRegeneration(started, script, forProjects)
-        if (projectsNeedingRegen.nonEmpty) {
-          Some(ScriptToRun(script, projectsNeedingRegen))
-        } else {
-          None
-        }
-      }.toList
-
-      if (scriptsNeedingRun.isEmpty) {
-        listener.onLog("All sourcegen outputs up to date, skipping", false)
-        IO.pure(SourceGenResult(0, scripts.size, Nil))
-      } else {
-        // Compile script projects first
-        val allScriptProjects = scriptProjectsWithDeps(started, scriptsNeedingRun.map(_.script))
-
-        for {
-          compileSuccess <- compileProjects(allScriptProjects)
-          result <-
-            if (!compileSuccess) {
-              IO.pure(SourceGenResult(0, 0, List("Failed to compile sourcegen script projects")))
-            } else {
-              // Run each script
-              runScriptsSequentially(started, scriptsNeedingRun, killSignal, listener).map { failures =>
-                SourceGenResult(scriptsNeedingRun.size, scripts.size - scriptsNeedingRun.size, failures)
-              }
+      val staleByScript: Either[DigestError, List[ScriptToRun]] =
+        scripts.toList.foldLeft[Either[DigestError, List[ScriptToRun]]](Right(Nil)) { case (acc, (script, forProjects)) =>
+          acc.flatMap { soFar =>
+            projectsNeedingRegeneration(started, digests, script, forProjects).map { stale =>
+              if (stale.nonEmpty) soFar :+ ScriptToRun(script, stale) else soFar
             }
-        } yield result
+          }
+        }
+
+      staleByScript match {
+        case Left(DigestError.FileVanished(path)) =>
+          IO.pure(SourceGenResult(0, 0, List(s"could not determine sourcegen staleness: $path vanished while hashing")))
+        case Right(Nil) =>
+          listener.onLog("All sourcegen outputs up to date, skipping", false)
+          IO.pure(SourceGenResult(0, scripts.size, Nil))
+        case Right(scriptsNeedingRun) =>
+          // Compile script projects first
+          val allScriptProjects = scriptProjectsWithDeps(started, scriptsNeedingRun.map(_.script))
+
+          for {
+            compileSuccess <- compileProjects(allScriptProjects)
+            result <-
+              if (!compileSuccess) {
+                IO.pure(SourceGenResult(0, 0, List("Failed to compile sourcegen script projects")))
+              } else {
+                // Run each script
+                runScriptsSequentially(started, digests, scriptsNeedingRun, killSignal, listener).map { failures =>
+                  SourceGenResult(scriptsNeedingRun.size, scripts.size - scriptsNeedingRun.size, failures)
+                }
+              }
+          } yield result
       }
     }
 
   private def runScriptsSequentially(
       started: Started,
+      digests: Digests,
       scripts: List[ScriptToRun],
       killSignal: Deferred[IO, KillReason],
       listener: SourceGenListener
   ): IO[List[String]] =
     scripts.foldLeft(IO.pure(List.empty[String])) { case (accIO, scriptToRun) =>
       accIO.flatMap { acc =>
-        runSingleScript(started, scriptToRun, killSignal, listener).map {
+        // Routed through `runOne` (not `runSingleScriptLocked` directly) so this legacy path takes the same semaphore + SourcegenLock + re-check-under-lock
+        // discipline as the production `makeSourcegenHandler` path, rather than quietly diverging from it.
+        runOne(started, digests, scriptToRun.script, scriptToRun.forProjects, regardless = Set.empty, killSignal, listener).map {
           case None        => acc
           case Some(error) => acc :+ error
         }
@@ -347,15 +285,17 @@ object SourceGenRunner {
   /** Per-script semaphores to prevent concurrent runs of the same sourcegen script.
     *
     * When multiple BSP operations (compile, test) run concurrently and both need the same sourcegen script, the semaphore ensures only one runs it. The second
-    * waiter re-checks timestamps under the semaphore and skips if the first run already produced fresh outputs.
+    * waiter re-checks the digest under the semaphore and skips if the first run already produced fresh outputs.
     *
     * Uses cats-effect Semaphore instead of ReentrantLock because IO fibers can switch threads between lock/unlock, causing IllegalMonitorStateException with
     * ReentrantLock.
     *
-    * Keyed on `(scriptProject, mainClass)` rather than `mainClass` alone — two different script projects can legitimately share a main-class name (e.g. both
-    * declare a `scripts.Generate`), and serializing across project boundaries because of that coincidence would block independent work.
+    * Keyed on `(workspace, scriptProject, mainClass)`, not `(scriptProject, mainClass)` alone (finding 9's same-process half): two different script projects
+    * can legitimately share a main-class name, and two *different workspaces* (two worktrees, two daemons sharing nothing else, or even one daemon serving
+    * both) must not serialize on each other just because they happen to declare the same script project name. This semaphore is JVM-local and is pure
+    * efficiency — it does nothing across processes, which is exactly what [[SourcegenLock]] (a real file lock) exists to cover below.
     */
-  private case class ScriptKey(scriptProject: CrossProjectName, mainClass: String)
+  private case class ScriptKey(workspace: Path, scriptProject: CrossProjectName, mainClass: String)
 
   private val scriptSemaphores = new ConcurrentHashMap[ScriptKey, cats.effect.std.Semaphore[IO]]()
 
@@ -371,32 +311,14 @@ object SourceGenRunner {
       case existing => IO.pure(existing)
     }
 
-  /** Delete `.sourcegen-stamp` files from generated dirs so that timestamp-based staleness detection will re-run the script next time. */
-  private def deleteStampFiles(
-      started: Started,
-      script: ScriptDef.Main,
-      forProjects: Set[CrossProjectName]
-  ): Unit =
-    forProjects.foreach { projectName =>
-      val projectPaths = started.projectPaths(projectName)
-      val dirs = Array(
-        projectPaths.sourcesDirs.generated.get(script),
-        projectPaths.resourcesDirs.generated.get(script)
-      ).flatten
-
-      dirs.foreach { dir =>
-        val stamp = dir.resolve(".sourcegen-stamp")
-        Files.deleteIfExists(stamp): Unit
-      }
-    }
-
-  /** Delete generated source/resource directories on failure.
+  /** Delete generated source/resource directories AND the [[SourcegenState]] record on failure.
     *
     * When sourcegen fails, stale generated sources from a previous successful run can cause confusing compilation errors on the next build attempt (e.g. Java
     * `record` keyword errors when old generated Java sources get fed to kotlinc). Deleting the directories ensures the next build either re-runs sourcegen or
-    * fails cleanly with "no sources".
+    * fails cleanly with "no sources" — and deleting the record ensures the next staleness check sees [[SourcegenState.NoRecord]] rather than comparing against
+    * a digest describing output that no longer exists.
     */
-  private def deleteGeneratedSources(
+  private def deleteGeneratedSourcesAndRecord(
       started: Started,
       script: ScriptDef.Main,
       forProjects: Set[CrossProjectName]
@@ -413,6 +335,7 @@ object SourceGenRunner {
           deleteRecursively(dir)
         }
       }
+      SourcegenState.deleteRecord(started.buildPaths, SourcegenRef(projectName, script))
     }
 
   private def deleteRecursively(path: Path): Unit = {
@@ -427,53 +350,68 @@ object SourceGenRunner {
 
   /** Run a single sourcegen script as a discrete step (caller provides the script project + its deps already compiled).
     *
-    * Timestamp-based short-circuit: if all target projects are already up-to-date relative to script inputs, returns `None` without forking.
+    * Digest-based short-circuit (D2): if all target projects are already [[SourcegenState.Fresh]], returns `None` without forking.
     *
-    * Guarded by a per-script semaphore so two concurrent DAG executions that happen to share a script don't fork it twice. When the second waiter gets the
-    * semaphore it re-checks timestamps — if the first caller already produced fresh outputs, the second skips.
+    * Guarded by a per-script semaphore so two concurrent DAG executions in this JVM that happen to share a script don't fork it twice. When the second waiter
+    * gets the semaphore it re-checks the digest — if the first caller already produced fresh output, the second skips. Across processes (two daemons, or this
+    * daemon and a `bleep sourcegen` CLI invocation), [[SourcegenLock]] inside [[runSingleScriptLocked]] is what actually excludes a concurrent run — this
+    * semaphore is a same-process optimization only.
     *
     * `regardless` are consumers to regenerate even when up to date — those `bleep sourcegen` named, since asking for it is the way to rerun a generator whose
-    * real inputs (git state, the network) the timestamps cannot see. The rest of `forProjects` regenerate only when stale. A compile passes none.
+    * real inputs (git state, the network) a content digest cannot see. The rest of `forProjects` regenerate only when stale. A compile passes none.
     *
     * Returns `None` on success, `Some(error)` on failure. Never throws.
     */
   def runOne(
       started: Started,
+      digests: Digests,
       script: ScriptDef.Main,
       forProjects: Set[CrossProjectName],
       regardless: Set[CrossProjectName],
       killSignal: Deferred[IO, KillReason],
       listener: SourceGenListener
   ): IO[Option[String]] =
-    getScriptSemaphore(ScriptKey(script.project, script.main)).flatMap { sem =>
+    getScriptSemaphore(ScriptKey(started.buildPaths.buildDir, script.project, script.main)).flatMap { sem =>
       sem.permit.use { _ =>
-        val stillNeeded = projectsNeedingRegeneration(started, script, forProjects) ++ forProjects.intersect(regardless)
-        if (stillNeeded.isEmpty) {
-          listener.onLog(s"Sourcegen ${script.main} already up to date", false)
-          IO.pure(None)
-        } else {
-          runSingleScriptLocked(started, ScriptToRun(script, stillNeeded), killSignal, listener)
+        projectsNeedingRegeneration(started, digests, script, forProjects) match {
+          case Left(DigestError.FileVanished(path)) =>
+            val error = s"Sourcegen ${script.main}: could not determine staleness — $path vanished while hashing; this request should be retried"
+            listener.onLog(error, true)
+            IO.pure(Some(error))
+          case Right(stale) =>
+            val stillNeeded = stale ++ forProjects.intersect(regardless)
+            if (stillNeeded.isEmpty) {
+              listener.onLog(s"Sourcegen ${script.main} already up to date", false)
+              IO.pure(None)
+            } else {
+              runSingleScriptLocked(started, digests, ScriptToRun(script, stillNeeded), killSignal, listener)
+            }
         }
       }
     }
 
-  /** Legacy per-script entry point (kept for `runScripts` callers). */
-  private def runSingleScript(
-      started: Started,
-      scriptToRun: ScriptToRun,
-      killSignal: Deferred[IO, KillReason],
-      listener: SourceGenListener
-  ): IO[Option[String]] =
-    runOne(started, scriptToRun.script, scriptToRun.forProjects, regardless = Set.empty, killSignal, listener)
+  /** One [[SourcegenLock]], Exclusive, per consumer in `consumers` — sorted by project name so two overlapping lock sets can never deadlock against each other,
+    * the same discipline [[bleep.bsp.MultiWorkspaceBspServer]]'s own project-lock acquisition uses.
+    */
+  private def sourcegenLocks(buildPaths: BuildPaths, consumers: Set[CrossProjectName], operation: String): Resource[IO, Unit] =
+    consumers.toList.sortBy(_.value).foldLeft(Resource.pure[IO, Unit](())) { (acc, consumer) =>
+      acc.flatMap(_ => SourcegenLock.acquire(buildPaths, consumer, ProjectLock.LockMode.Exclusive, lockTimeout, () => (), operation).void)
+    }
 
-  /** Run a single sourcegen script by forking a separate JVM. Caller must hold the script lock.
+  /** Run a single sourcegen script by forking a separate JVM. Caller must hold the script semaphore.
     *
     * Forks the script into its own JVM process to avoid classloader conflicts between the BSP server's classpath (which includes zinc/scala-compiler transitive
     * deps like scala-parser-combinators_2.13) and the script's own classpath (which may include scala-parser-combinators_3). The forked JVM runs
     * `BleepCodegenScript.main()` which calls `bootstrap.forScript()` to load the build and execute the script.
+    *
+    * Takes [[SourcegenLock]] Exclusive on every consumer in `scriptToRun.forProjects` for the ENTIRE run, including the failure-cleanup path (finding 9):
+    * before this, nothing excluded a consumer's compile from reading generated output mid-write, and a failed run's cleanup deleted real files with no lock
+    * held at all — a second fork (or a consumer's compile) could observe a half-deleted or half-written directory. The lock is released only after either a
+    * successful run's output has been verified and recorded, or a failed run's cleanup has finished.
     */
   private def runSingleScriptLocked(
       started: Started,
+      digests: Digests,
       scriptToRun: ScriptToRun,
       killSignal: Deferred[IO, KillReason],
       listener: SourceGenListener
@@ -492,60 +430,128 @@ object SourceGenRunner {
         IO.pure(Some(error))
 
       case Right(cp) =>
-        val projectArgs = scriptToRun.forProjects.toList.flatMap(p => List("-p", p.value))
-        val dirArgs = List("-d", started.buildPaths.buildDir.toString)
-        // Always bound the fork. An unstated -Xmx means HotSpot gives this script a quarter of the
-        // machine, which the governor has already reserved against on the assumption it does not.
-        val jvmOptions = List(s"-Xmx${bleep.MachineResources.forkHeapMb(started.config.bspServerConfigOrDefault.sourcegenMaxMemory)}m")
-        val cmd = jvmRunCommand.cmd(started.resolvedJvm.forceGet, jvmOptions, cp, script.main, dirArgs ++ projectArgs)
-
-        val pb = new ProcessBuilder(cmd*)
-        pb.directory(started.buildPaths.buildDir.toFile)
-
-        ProcessRunner.runWithOutput(pb, killSignal).map { outcome =>
-          val durationMs = System.currentTimeMillis() - startTime
-          outcome match {
-            case Outcome.RunOutcome.Completed(0, stdout, _) =>
-              // Log script stdout if non-empty
-              if (stdout.nonEmpty) {
-                stdout.split("\n").foreach(line => listener.onLog(line, false))
-              }
-              listener.onLog(s"Sourcegen ${script.main} completed successfully", false)
-              listener.onScriptFinished(script.main, success = true, durationMs, None)
-              None
-
-            case Outcome.RunOutcome.Completed(exitCode, stdout, stderr) =>
-              deleteGeneratedSources(started, script, scriptToRun.forProjects)
-              deleteStampFiles(started, script, scriptToRun.forProjects)
-              if (stdout.nonEmpty) {
-                stdout.split("\n").foreach(line => listener.onLog(line, false))
-              }
-              val error = SourceGenRunner.failureMessage(script.main, s"exit code $exitCode", stdout, stderr)
-              listener.onLog(error, true)
-              listener.onScriptFinished(script.main, success = false, durationMs, Some(error))
-              Some(error)
-
-            case Outcome.RunOutcome.Crashed(signal, _, stdout, stderr) =>
-              deleteGeneratedSources(started, script, scriptToRun.forProjects)
-              deleteStampFiles(started, script, scriptToRun.forProjects)
-              if (stdout.nonEmpty) {
-                stdout.split("\n").foreach(line => listener.onLog(line, false))
-              }
-              val error = SourceGenRunner.failureMessage(script.main, SourceGenRunner.describeSignal(signal), stdout, stderr)
-              listener.onLog(error, true)
-              listener.onScriptFinished(script.main, success = false, durationMs, Some(error))
-              Some(error)
-
-            case Outcome.RunOutcome.Killed(reason, _, _) =>
-              deleteGeneratedSources(started, script, scriptToRun.forProjects)
-              deleteStampFiles(started, script, scriptToRun.forProjects)
-              val error = s"Sourcegen ${script.main} killed: $reason"
-              listener.onLog(error, true)
-              listener.onScriptFinished(script.main, success = false, durationMs, Some(error))
-              Some(error)
-          }
+        sourcegenLocks(started.buildPaths, scriptToRun.forProjects, operation = s"sourcegen ${script.main}").use { _ =>
+          runLockedFork(started, digests, scriptToRun, cp, startTime, killSignal, listener)
         }
     }
+  }
+
+  private def runLockedFork(
+      started: Started,
+      digests: Digests,
+      scriptToRun: ScriptToRun,
+      cp: List[Path],
+      startTime: Long,
+      killSignal: Deferred[IO, KillReason],
+      listener: SourceGenListener
+  ): IO[Option[String]] = {
+    val script = scriptToRun.script
+    val projectArgs = scriptToRun.forProjects.toList.flatMap(p => List("-p", p.value))
+    val dirArgs = List("-d", started.buildPaths.buildDir.toString)
+    // Always bound the fork. An unstated -Xmx means HotSpot gives this script a quarter of the
+    // machine, which the governor has already reserved against on the assumption it does not.
+    val jvmOptions = List(s"-Xmx${bleep.MachineResources.forkHeapMb(started.config.bspServerConfigOrDefault.sourcegenMaxMemory)}m")
+    val cmd = jvmRunCommand.cmd(started.resolvedJvm.forceGet, jvmOptions, cp, script.main, dirArgs ++ projectArgs)
+
+    val pb = new ProcessBuilder(cmd*)
+    pb.directory(started.buildPaths.buildDir.toFile)
+
+    ProcessRunner.runWithOutput(pb, killSignal).flatMap { outcome =>
+      val durationMs = System.currentTimeMillis() - startTime
+      outcome match {
+        case Outcome.RunOutcome.Completed(0, stdout, _) =>
+          if (stdout.nonEmpty) {
+            stdout.split("\n").foreach(line => listener.onLog(line, false))
+          }
+          verifyOutputAndRecord(started, digests, scriptToRun, durationMs, listener)
+
+        case Outcome.RunOutcome.Completed(exitCode, stdout, stderr) =>
+          failAndCleanUp(started, scriptToRun, durationMs, stdout, listener, failureMessage(script.main, s"exit code $exitCode", stdout, stderr))
+
+        case Outcome.RunOutcome.Crashed(signal, _, stdout, stderr) =>
+          failAndCleanUp(started, scriptToRun, durationMs, stdout, listener, failureMessage(script.main, describeSignal(signal), stdout, stderr))
+
+        case Outcome.RunOutcome.Killed(reason, _, _) =>
+          failAndCleanUp(started, scriptToRun, durationMs, "", listener, s"Sourcegen ${script.main} killed: $reason")
+      }
+    }
+  }
+
+  /** D6: the fork exited 0, which is as far as the script's own contract goes — it never reports *where* it wrote anything, so "exit 0" alone is not proof the
+    * daemon's expected output actually exists. Checks [[SourcegenState.outputPresent]] for every consumer, but — see the class doc on [[SourcegenState]] — only
+    * flags a REGRESSION: a consumer whose PRIOR record said its declared output held files, and now doesn't. A script that has never, on any run, put anything
+    * under `Target.sources`/`Target.resources` (`bleep.plugin.quarkus.QuarkusTestModelGen` writes its real output elsewhere under the project's own build
+    * directory by design) is not an error; the FIRST run of a declaration that is version-skewed from the start gets no baseline to regress from either, same
+    * as before this check existed. What this does catch is a declaration that WAS producing real output and silently stops, which is the actual catchable shape
+    * of the version-skew hazard behind `mcp-sourcegen-not-visible`/`mcp-stale-dfmt-version-errors` — the forked script's `bleep-core` and the daemon's
+    * disagreeing about where `generatedSourcesDir` points. A regressed consumer's record is left untouched (not overwritten with the bad `hadOutput=false`
+    * observation) so the failure keeps being reported on every later check instead of being silently healed by this run's own write. Every other consumer still
+    * gets its record written, even if a sibling consumer regressed — a partial success should not be thrown away.
+    */
+  private def verifyOutputAndRecord(
+      started: Started,
+      digests: Digests,
+      scriptToRun: ScriptToRun,
+      durationMs: Long,
+      listener: SourceGenListener
+  ): IO[Option[String]] = IO {
+    val script = scriptToRun.script
+
+    case class Observed(project: CrossProjectName, ref: SourcegenRef, nowPresent: Boolean, previouslyHadOutput: Boolean)
+    val observed = scriptToRun.forProjects.toList.map { p =>
+      val ref = SourcegenRef(p, script)
+      val nowPresent = SourcegenState.outputPresent(started.projectPaths(p), script)
+      val previouslyHadOutput = SourcegenState.readRecord(started.buildPaths, ref).exists(_.hadOutput)
+      Observed(p, ref, nowPresent, previouslyHadOutput)
+    }
+    val (regressed, ok) = observed.partition(o => o.previouslyHadOutput && !o.nowPresent)
+
+    ok.foreach { o =>
+      digests.generator(o.ref) match {
+        case Right(digest)                        => SourcegenState.record(started.buildPaths, o.ref, digest, hadOutput = o.nowPresent)
+        case Left(DigestError.FileVanished(path)) =>
+          // Best-effort metadata, not the run's own result (D4 — the vanished-file race is real but doesn't undo a run that otherwise produced real output):
+          // not recording here just means the next staleness check sees NoRecord instead of Fresh for this one consumer, a wasted rerun, not a correctness
+          // problem.
+          listener.onLog(s"Sourcegen ${script.main}: not recording ${o.project.value}'s state — $path vanished while hashing", true)
+      }
+    }
+
+    if (regressed.isEmpty) {
+      listener.onLog(s"Sourcegen ${script.main} completed successfully", false)
+      listener.onScriptFinished(script.main, success = true, durationMs, None)
+      None
+    } else {
+      val expected = regressed.map { o =>
+        val paths = started.projectPaths(o.project)
+        val dirs = List(paths.sourcesDirs.generated.get(script), paths.resourcesDirs.generated.get(script)).flatten
+        s"  ${o.project.value}: previously produced output here, now empty — expected under ${dirs.mkString(" or ")}"
+      }
+      val error =
+        (s"Sourcegen ${script.main} exited successfully but output that was previously present is now missing for ${regressed.size} of " +
+          s"${scriptToRun.forProjects.size} project(s) — this usually means the forked script's bleep-core version disagrees with this daemon's about " +
+          "where output belongs:" :: expected).mkString("\n")
+      listener.onLog(error, true)
+      listener.onScriptFinished(script.main, success = false, durationMs, Some(error))
+      Some(error)
+    }
+  }
+
+  private def failAndCleanUp(
+      started: Started,
+      scriptToRun: ScriptToRun,
+      durationMs: Long,
+      stdout: String,
+      listener: SourceGenListener,
+      error: String
+  ): IO[Option[String]] = IO {
+    deleteGeneratedSourcesAndRecord(started, scriptToRun.script, scriptToRun.forProjects)
+    if (stdout.nonEmpty) {
+      stdout.split("\n").foreach(line => listener.onLog(line, false))
+    }
+    listener.onLog(error, true)
+    listener.onScriptFinished(scriptToRun.script.main, success = false, durationMs, Some(error))
+    Some(error)
   }
 
   /** Build classpath for running a script project in a forked JVM. */

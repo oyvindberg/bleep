@@ -1,6 +1,6 @@
 package bleep.bsp
 
-import bleep.{model, ProjectPaths, RelPath}
+import bleep.*
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
@@ -10,37 +10,49 @@ import java.time.Instant
 import scala.collection.immutable.SortedSet
 import scala.jdk.StreamConverters.*
 
-/** Does a directory declared under `sourceGlobs` re-run the generator?
+/** Pins D2: sourcegen staleness is decided by content digest ([[SourcegenState]]/[[Digests.generator]]) and NEVER by mtime.
   *
-  * It used to not. `sourceGlobs` reached the `--watch` file watcher and nothing else, so the watcher woke up on a schema edit, triggered a compile, and the
-  * compile skipped the generator because the staleness check had never heard of `schema/`. The user saw a build run and produce stale code, which is worse than
-  * seeing nothing happen at all.
-  *
-  * Timestamps here are set explicitly rather than by writing files in sequence — filesystem mtime granularity is one second on some filesystems, which would
-  * make "the input is newer than the output" a coin flip.
+  * It used to be mtime comparison (`SourceGenRunner.projectsNeedingRegeneration`/`mostRecentFile`, now gone). `git worktree add` resets every file's mtime to
+  * checkout time, and `CloneDir`'s copy strategies preserve the *source's* old mtimes — so a worktree's freshly-cloned generated output could look older, or
+  * newer, than the real sources that produced it, with no relationship to whether the content actually changed (#724-B). These tests set mtimes to deliberately
+  * misleading values and assert the decision only ever tracks content.
   */
 class SourcegenStalenessTest extends AnyFunSuite with Matchers {
 
   private def cpn(name: String): model.CrossProjectName =
     model.CrossProjectName(model.ProjectName(name), None)
 
-  private def script(globs: String*): model.ScriptDef.Main =
-    model.ScriptDef.Main(cpn("scripts"), "gen.Main", model.JsonSet(SortedSet.from(globs.map(RelPath.force))), model.JsonSet.empty, None)
+  private val testJvm: model.Jvm = model.Jvm("temurin:17", None)
 
-  private def emptyDirs: ProjectPaths.DirsByOrigin =
-    ProjectPaths.DirsByOrigin(SortedSet.empty, Map.empty, Map.empty, None, Nil, stamps = None)
+  private def replacementsFor(buildPaths: BuildPaths): model.Replacements = model.Replacements.paths(buildPaths.buildDir, UserPaths.fromAppDirs)
 
-  /** ProjectPaths for a consumer: no sources of its own, one generated output directory per script. */
-  private def consumerPaths(workspace: Path, name: String, forScript: model.ScriptDef.Main): ProjectPaths = {
-    val dir = workspace.resolve(name)
-    ProjectPaths(
-      dir = dir,
-      targetDir = workspace.resolve(".bleep").resolve(name),
-      sourcesDirs = emptyDirs.copy(generated = Map(forScript -> workspace.resolve(".bleep/generated-sources").resolve(name))),
-      resourcesDirs = emptyDirs,
-      isTestProject = false,
-      hasPostCompile = false
+  private def digestsOf(build: model.Build, buildPaths: BuildPaths): Digests = Digests.of(build, buildPaths, replacementsFor(buildPaths))
+
+  private def makeBuild(projects: (String, model.Project)*): model.Build.Exploded =
+    model.Build.Exploded(
+      $version = model.BleepVersion("test"),
+      explodedProjects = projects.map { case (name, p) => cpn(name) -> p }.toMap,
+      resolvers = model.JsonList.empty,
+      jvm = Some(testJvm),
+      scripts = Map.empty,
+      remoteCache = None
     )
+
+  private def scriptDef(scriptProject: String, globs: String*): model.ScriptDef.Main =
+    model.ScriptDef.Main(cpn(scriptProject), "gen.Main", model.JsonSet(SortedSet.from(globs.map(RelPath.force))), model.JsonSet.empty, None)
+
+  private def deleteRecursively(path: Path): Unit =
+    if (Files.exists(path)) {
+      if (Files.isDirectory(path))
+        scala.util.Using(Files.list(path))(_.toScala(List)).get.foreach(deleteRecursively)
+      else path.toFile.setWritable(true).discard()
+      Files.delete(path)
+    }
+
+  private def withWorkspace(f: (Path, BuildPaths) => Unit): Unit = {
+    val workspace = Files.createTempDirectory("bleep-sourcegen-staleness-")
+    try f(workspace, BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal))
+    finally deleteRecursively(workspace)
   }
 
   private def writeAt(file: Path, content: String, at: Instant): Unit = {
@@ -49,121 +61,179 @@ class SourcegenStalenessTest extends AnyFunSuite with Matchers {
     Files.setLastModifiedTime(file, FileTime.from(at)): Unit
   }
 
-  private def deleteRecursively(path: Path): Unit =
-    if (Files.exists(path)) {
-      if (Files.isDirectory(path))
-        scala.util.Using(Files.list(path))(_.toScala(List)).get.foreach(deleteRecursively)
-      else path.toFile.setWritable(true): Unit
-      Files.delete(path)
-    }
-
-  private def withWorkspace(f: Path => Unit): Unit = {
-    val workspace = Files.createTempDirectory("bleep-sourcegen-staleness-")
-    try f(workspace)
-    finally deleteRecursively(workspace)
-  }
-
   private val old = Instant.parse("2020-01-01T00:00:00Z")
   private val recent = Instant.parse("2030-01-01T00:00:00Z")
 
-  test("a file under a declared sourceGlobs directory that is newer than the output makes the script stale") {
-    withWorkspace { workspace =>
-      val s = script("../schema")
-      val paths = consumerPaths(workspace, "myapp", s)
-      val scriptSrc = workspace.resolve("scripts/src/scala")
+  /** Simulates what a real [[BleepCodegenScript]] run would have left behind: real file content under the consumer's generated-output directory for `script`,
+    * so [[SourcegenState.outputPresent]] sees it exactly the way it would after a genuine run — not a directory this test fabricated by other means.
+    */
+  private def writeGeneratedOutput(buildPaths: BuildPaths, consumer: model.CrossProjectName, script: model.ScriptDef.Main, at: Instant): Path = {
+    val dir = buildPaths.generatedSourcesDir(consumer, script.folderName)
+    writeAt(dir.resolve("Generated.scala"), "object Generated", at)
+    dir
+  }
 
-      writeAt(scriptSrc.resolve("Main.scala"), "object Main", old)
-      writeAt(paths.sourcesDirs.generated(s).resolve(".sourcegen-stamp"), "", old.plusSeconds(60))
-      writeAt(workspace.resolve("schema/users.sql"), "create table users (id int)", recent)
+  test("the literal #724-B repro: output older than every input, or newer than every input, never changes a Fresh verdict") {
+    withWorkspace { (workspace, buildPaths) =>
+      val s = scriptDef("scripts")
+      val scripts = model.Project.empty.copy(sources = model.JsonSet(SortedSet(RelPath.force("src/scala"))))
+      val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(s: model.ScriptDef)))
+      val build = makeBuild("scripts" -> scripts, "myapp" -> myapp)
+      val projectPaths = buildPaths.project(cpn("myapp"), myapp, Set.empty, replacementsFor(buildPaths))
+      val ref = SourcegenRef(cpn("myapp"), s)
 
-      SourceGenRunner.projectsNeedingRegeneration(
+      writeAt(workspace.resolve("scripts/src/scala/Main.scala"), "object Main", old)
+      val outDir = writeGeneratedOutput(buildPaths, cpn("myapp"), s, at = old.plusSeconds(60))
+
+      val digest = digestsOf(build, buildPaths).generator(ref).getOrElse(fail("expected a digest"))
+      SourcegenState.record(buildPaths, ref, digest, hadOutput = true)
+
+      // Output "looks" far older than the input — the exact shape of a `CloneDir`-copied generated dir sitting next to a freshly checked-out worktree.
+      Files.setLastModifiedTime(outDir.resolve("Generated.scala"), FileTime.from(Instant.parse("1990-01-01T00:00:00Z")))
+      SourcegenState.read(buildPaths, projectPaths, digestsOf(build, buildPaths), ref) shouldBe Right(SourcegenState.Fresh(digest))
+
+      // Output "looks" far newer than the input, and the input itself gets touched (mtime only, not content) too — the exact shape of `git worktree add`
+      // resetting every mtime to checkout time.
+      Files.setLastModifiedTime(outDir.resolve("Generated.scala"), FileTime.from(recent.plusSeconds(1)))
+      Files.setLastModifiedTime(workspace.resolve("scripts/src/scala/Main.scala"), FileTime.from(recent))
+      SourcegenState.read(buildPaths, projectPaths, digestsOf(build, buildPaths), ref) shouldBe Right(SourcegenState.Fresh(digest))
+    }
+  }
+
+  test("content that actually changed is caught even when its mtime is set to look older than the recorded output") {
+    withWorkspace { (workspace, buildPaths) =>
+      val s = scriptDef("scripts")
+      val scripts = model.Project.empty.copy(sources = model.JsonSet(SortedSet(RelPath.force("src/scala"))))
+      val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(s: model.ScriptDef)))
+      val build = makeBuild("scripts" -> scripts, "myapp" -> myapp)
+      val projectPaths = buildPaths.project(cpn("myapp"), myapp, Set.empty, replacementsFor(buildPaths))
+      val ref = SourcegenRef(cpn("myapp"), s)
+
+      writeAt(workspace.resolve("scripts/src/scala/Main.scala"), "object Main", old)
+      writeGeneratedOutput(buildPaths, cpn("myapp"), s, at = recent)
+
+      val before = digestsOf(build, buildPaths).generator(ref).getOrElse(fail("expected a digest"))
+      SourcegenState.record(buildPaths, ref, before, hadOutput = true)
+
+      // Real content change, but mtime set OLDER than the recorded output's — under the old mtime-comparison scheme this would have been judged fresh.
+      writeAt(workspace.resolve("scripts/src/scala/Main.scala"), "object Main { val x = 1 }", old.minusSeconds(1000))
+
+      val after = digestsOf(build, buildPaths).generator(ref).getOrElse(fail("expected a digest"))
+      after should not be before
+      SourcegenState.read(buildPaths, projectPaths, digestsOf(build, buildPaths), ref) shouldBe Right(SourcegenState.InputsChanged(before, after))
+    }
+  }
+
+  test("bumping a dependency's version on the script project reruns the generator even though no file's mtime (or content) changed") {
+    withWorkspace { (_, buildPaths) =>
+      val s = scriptDef("scripts")
+      val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(s: model.ScriptDef)))
+
+      val scriptsV1 = model.Project.empty.copy(dependencies = model.JsonSet(SortedSet(model.Dep.Java("com.example", "codegen-lib", "1.0.0"): model.Dep)))
+      val scriptsV2 = model.Project.empty.copy(dependencies = model.JsonSet(SortedSet(model.Dep.Java("com.example", "codegen-lib", "1.0.1"): model.Dep)))
+
+      val buildV1 = makeBuild("scripts" -> scriptsV1, "myapp" -> myapp)
+      val buildV2 = makeBuild("scripts" -> scriptsV2, "myapp" -> myapp)
+      val projectPaths = buildPaths.project(cpn("myapp"), myapp, Set.empty, replacementsFor(buildPaths))
+      val ref = SourcegenRef(cpn("myapp"), s)
+
+      writeGeneratedOutput(buildPaths, cpn("myapp"), s, at = recent)
+      val before = digestsOf(buildV1, buildPaths).generator(ref).getOrElse(fail("expected a digest"))
+      SourcegenState.record(buildPaths, ref, before, hadOutput = true)
+
+      // No file anywhere under the workspace changed — only `bleep.yaml`'s own `dependencies:` field, which this test represents directly as a different
+      // exploded `Project`, the same way a real `bleep.yaml` edit would re-explode to one.
+      val after = digestsOf(buildV2, buildPaths).generator(ref).getOrElse(fail("expected a digest"))
+      after should not be before
+      SourcegenState.read(buildPaths, projectPaths, digestsOf(buildV2, buildPaths), ref) shouldBe Right(SourcegenState.InputsChanged(before, after))
+    }
+  }
+
+  test("no record at all reads as NoRecord, not as some other kind of stale") {
+    withWorkspace { (_, buildPaths) =>
+      val s = scriptDef("scripts")
+      val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(s: model.ScriptDef)))
+      val build = makeBuild("scripts" -> model.Project.empty, "myapp" -> myapp)
+      val projectPaths = buildPaths.project(cpn("myapp"), myapp, Set.empty, replacementsFor(buildPaths))
+
+      SourcegenState.read(buildPaths, projectPaths, digestsOf(build, buildPaths), SourcegenRef(cpn("myapp"), s)) shouldBe Right(SourcegenState.NoRecord)
+    }
+  }
+
+  test("a record matching the current digest, whose output REGRESSED from present to empty, reads as OutputMissing") {
+    withWorkspace { (_, buildPaths) =>
+      val s = scriptDef("scripts")
+      val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(s: model.ScriptDef)))
+      val build = makeBuild("scripts" -> model.Project.empty, "myapp" -> myapp)
+      val projectPaths = buildPaths.project(cpn("myapp"), myapp, Set.empty, replacementsFor(buildPaths))
+      val ref = SourcegenRef(cpn("myapp"), s)
+
+      // Record a digest with hadOutput=true (as if a previous run had really produced output), but no file actually exists under the declared output
+      // directory right now — the version-skew shape D6 exists to catch: the forked script's bleep-core and the daemon's disagree about where output
+      // belongs, so real files that DID land somewhere on an earlier run now land nowhere the daemon will look.
+      val digest = digestsOf(build, buildPaths).generator(ref).getOrElse(fail("expected a digest"))
+      SourcegenState.record(buildPaths, ref, digest, hadOutput = true)
+
+      SourcegenState.read(buildPaths, projectPaths, digestsOf(build, buildPaths), ref) shouldBe Right(SourcegenState.OutputMissing)
+    }
+  }
+
+  test("a script that NEVER produces output under its declared directories (writes elsewhere by design) is Fresh, not OutputMissing") {
+    withWorkspace { (_, buildPaths) =>
+      // The real shape of `bleep.plugin.quarkus.QuarkusTestModelGen`: every successful run writes its real output somewhere else entirely under the
+      // project's own build directory, never touching `Target.sources`/`Target.resources`. A blanket "output must be non-empty" rule would report every
+      // single compile of such a project as OutputMissing, forever — a permanent false positive, not a version-skew finding.
+      val s = scriptDef("scripts")
+      val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(s: model.ScriptDef)))
+      val build = makeBuild("scripts" -> model.Project.empty, "myapp" -> myapp)
+      val projectPaths = buildPaths.project(cpn("myapp"), myapp, Set.empty, replacementsFor(buildPaths))
+      val ref = SourcegenRef(cpn("myapp"), s)
+
+      val digest = digestsOf(build, buildPaths).generator(ref).getOrElse(fail("expected a digest"))
+      SourcegenState.record(buildPaths, ref, digest, hadOutput = false)
+
+      SourcegenState.read(buildPaths, projectPaths, digestsOf(build, buildPaths), ref) shouldBe Right(SourcegenState.Fresh(digest))
+    }
+  }
+
+  test("two consumers of one script are judged separately, because sourceGlobs resolves against each consumer's own folder") {
+    withWorkspace { (workspace, buildPaths) =>
+      val s = scriptDef("scripts", "../schema")
+      // Two different parent folders, NOT two sibling directories of the workspace root: `../schema` resolves relative to each consumer's OWN folder
+      // (`ProjectInputs.declaredSourcegenInputs`), so two consumers directly under the workspace root would both resolve `../schema` to the SAME shared
+      // `<workspace>/schema` — this nesting is what actually gives them two different directories to disagree about.
+      val staleApp = model.Project.empty.copy(folder = Some(RelPath.force("group-a/stale-app")), sourcegen = model.JsonSet(SortedSet(s: model.ScriptDef)))
+      val freshApp = model.Project.empty.copy(folder = Some(RelPath.force("group-b/fresh-app")), sourcegen = model.JsonSet(SortedSet(s: model.ScriptDef)))
+      val build = makeBuild("scripts" -> model.Project.empty, "stale-app" -> staleApp, "fresh-app" -> freshApp)
+
+      writeAt(workspace.resolve("group-a/schema/users.sql"), "original", old)
+      writeAt(workspace.resolve("group-b/schema/users.sql"), "original", old)
+
+      val staleRef = SourcegenRef(cpn("stale-app"), s)
+      val freshRef = SourcegenRef(cpn("fresh-app"), s)
+      writeGeneratedOutput(buildPaths, cpn("stale-app"), s, at = recent)
+      writeGeneratedOutput(buildPaths, cpn("fresh-app"), s, at = recent)
+
+      val d0 = digestsOf(build, buildPaths)
+      SourcegenState.record(buildPaths, staleRef, d0.generator(staleRef).getOrElse(fail("expected a digest")), hadOutput = true)
+      SourcegenState.record(buildPaths, freshRef, d0.generator(freshRef).getOrElse(fail("expected a digest")), hadOutput = true)
+
+      // Only stale-app's schema (group-a) changes.
+      writeAt(workspace.resolve("group-a/schema/users.sql"), "changed", old)
+
+      val staleAppPaths = buildPaths.project(cpn("stale-app"), staleApp, Set.empty, replacementsFor(buildPaths))
+      val freshAppPaths = buildPaths.project(cpn("fresh-app"), freshApp, Set.empty, replacementsFor(buildPaths))
+
+      SourceGenRunner.staleConsumers(
+        buildPaths,
+        digestsOf(build, buildPaths),
         s,
-        Set(cpn("myapp")),
-        Array(scriptSrc),
-        _ => paths
-      ) shouldBe Set(cpn("myapp"))
-    }
-  }
-
-  test("the same layout without the sourceGlobs declaration is considered up to date") {
-    withWorkspace { workspace =>
-      val s = script()
-      val paths = consumerPaths(workspace, "myapp", s)
-      val scriptSrc = workspace.resolve("scripts/src/scala")
-
-      writeAt(scriptSrc.resolve("Main.scala"), "object Main", old)
-      writeAt(paths.sourcesDirs.generated(s).resolve(".sourcegen-stamp"), "", old.plusSeconds(60))
-      writeAt(workspace.resolve("schema/users.sql"), "create table users (id int)", recent)
-
-      SourceGenRunner.projectsNeedingRegeneration(s, Set(cpn("myapp")), Array(scriptSrc), _ => paths) shouldBe empty
-    }
-  }
-
-  test("a declared directory older than the output leaves the script up to date") {
-    withWorkspace { workspace =>
-      val s = script("../schema")
-      val paths = consumerPaths(workspace, "myapp", s)
-      val scriptSrc = workspace.resolve("scripts/src/scala")
-
-      writeAt(scriptSrc.resolve("Main.scala"), "object Main", old)
-      writeAt(workspace.resolve("schema/users.sql"), "create table users (id int)", old)
-      writeAt(paths.sourcesDirs.generated(s).resolve(".sourcegen-stamp"), "", recent)
-
-      SourceGenRunner.projectsNeedingRegeneration(s, Set(cpn("myapp")), Array(scriptSrc), _ => paths) shouldBe empty
-    }
-  }
-
-  test("a declared directory is enough on its own when the script project has no sources yet") {
-    withWorkspace { workspace =>
-      val s = script("../schema")
-      val paths = consumerPaths(workspace, "myapp", s)
-
-      writeAt(paths.sourcesDirs.generated(s).resolve(".sourcegen-stamp"), "", old)
-      writeAt(workspace.resolve("schema/users.sql"), "create table users (id int)", recent)
-
-      SourceGenRunner.projectsNeedingRegeneration(s, Set(cpn("myapp")), Array.empty, _ => paths) shouldBe Set(cpn("myapp"))
-    }
-  }
-
-  test("no inputs anywhere means the script is skipped, not run") {
-    withWorkspace { workspace =>
-      val s = script("../schema")
-      val paths = consumerPaths(workspace, "myapp", s)
-
-      writeAt(paths.sourcesDirs.generated(s).resolve(".sourcegen-stamp"), "", old)
-
-      SourceGenRunner.projectsNeedingRegeneration(s, Set(cpn("myapp")), Array.empty, _ => paths) shouldBe empty
-    }
-  }
-
-  test("two consumers of one script are judged separately, because sourceGlobs resolves against each consumer's folder") {
-    withWorkspace { workspace =>
-      // Both consumers declare `../schema`, but the path resolves against their own folder, so they
-      // are two different directories. Only the one whose directory changed is regenerated.
-      val s = script("../schema")
-      val stale = consumerPaths(workspace.resolve("stale-side"), "myapp", s)
-      val fresh = consumerPaths(workspace.resolve("fresh-side"), "otherapp", s)
-      val scriptSrc = workspace.resolve("scripts/src/scala")
-
-      writeAt(scriptSrc.resolve("Main.scala"), "object Main", old)
-
-      writeAt(stale.sourcesDirs.generated(s).resolve(".sourcegen-stamp"), "", old.plusSeconds(60))
-      writeAt(workspace.resolve("stale-side/schema/users.sql"), "changed", recent)
-
-      writeAt(fresh.sourcesDirs.generated(s).resolve(".sourcegen-stamp"), "", recent.plusSeconds(60))
-      writeAt(workspace.resolve("fresh-side/schema/users.sql"), "unchanged", old)
-
-      val pathsFor: model.CrossProjectName => ProjectPaths = {
-        case n if n == cpn("myapp") => stale
-        case _                      => fresh
-      }
-
-      SourceGenRunner.projectsNeedingRegeneration(
-        s,
-        Set(cpn("myapp"), cpn("otherapp")),
-        Array(scriptSrc),
-        pathsFor
-      ) shouldBe Set(cpn("myapp"))
+        Set(cpn("stale-app"), cpn("fresh-app")),
+        {
+          case n if n == cpn("stale-app") => staleAppPaths
+          case _                          => freshAppPaths
+        }
+      ) shouldBe Right(Set(cpn("stale-app")))
     }
   }
 }
