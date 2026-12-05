@@ -1,6 +1,6 @@
 package bleep.bsp
 
-import bleep.{bleepExceptionOps, BleepConfigOps, UserPaths}
+import bleep.{bleepExceptionOps, BleepConfigOps, ProjectLock, UserPaths}
 import cats.effect.unsafe.implicits.global
 import libdaemonjvm._
 import libdaemonjvm.internal.{LockProcess, SocketHandler}

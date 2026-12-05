@@ -727,7 +727,8 @@ class MultiWorkspaceBspServer(
           outputDir = fromPaths.variantBuildDir(crossName).resolve("classes"),
           mode = ProjectLock.LockMode.Shared,
           timeout = lockTimeout,
-          onContention = () => logger.info(s"copy-state waiting to read in-flight compile of ${crossName.value}")
+          onContention = () => logger.info(s"copy-state waiting to read in-flight compile of ${crossName.value}"),
+          operation = "copy-state read"
         )
         .use(_ => action)
 
@@ -740,7 +741,8 @@ class MultiWorkspaceBspServer(
           outputDir = toPaths.variantBuildDir(crossName).resolve("classes"),
           mode = ProjectLock.LockMode.Exclusive,
           timeout = lockTimeout,
-          onContention = () => logger.info(s"copy-state waiting for exclusive access to new worktree copy of ${crossName.value}")
+          onContention = () => logger.info(s"copy-state waiting for exclusive access to new worktree copy of ${crossName.value}"),
+          operation = "copy-state clone"
         )
         .void
 
@@ -3518,7 +3520,7 @@ class MultiWorkspaceBspServer(
         } else { () => () }
 
         val one = ProjectLock
-          .acquire(proj, dir, mode, lockTimeout, onContention)
+          .acquire(proj, dir, mode, lockTimeout, onContention, operation = "compile")
           .evalTap { hadContention =>
             IO {
               if (hadContention && proj == project) {
@@ -3578,7 +3580,7 @@ class MultiWorkspaceBspServer(
           }
       // Same global order as a compile's locks, so the two cannot deadlock.
       val locks = specs.sortBy(_._1.value).foldLeft(cats.effect.Resource.pure[IO, Unit](())) { case (acc, (proj, dir, mode)) =>
-        acc.flatMap(_ => ProjectLock.acquire(proj, dir, mode, lockTimeout, () => ()).void)
+        acc.flatMap(_ => ProjectLock.acquire(proj, dir, mode, lockTimeout, () => (), operation = "post-compile").void)
       }
       locks.use { _ =>
         PostCompileRunner.run(started, project, killSignal, line => bspInfo(line)).flatMap {
@@ -5339,7 +5341,8 @@ class MultiWorkspaceBspServer(
             outputDir = classesDir,
             mode = ProjectLock.LockMode.Exclusive,
             timeout = lockTimeout,
-            onContention = () => logger.info(s"Waiting for lock to clean ${crossName.value}")
+            onContention = () => logger.info(s"Waiting for lock to clean ${crossName.value}"),
+            operation = "clean-cache"
           )
           .use { _ =>
             IO.blocking {

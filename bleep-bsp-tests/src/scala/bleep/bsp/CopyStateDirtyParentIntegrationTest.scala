@@ -1,5 +1,6 @@
 package bleep.bsp
 
+import bleep.ProjectLock
 import bleep.analysis.{deleteRecursively, BspTestBuild, BspTestHarness, CompilerResolver, NoopManifestStore, ScalaConfig}
 import bleep.bsp.protocol.{BleepServerAdmin, CopyStateResponse}
 import bleep.model
@@ -600,7 +601,14 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
             // Freeze copy-state reading `aaa` from A — never touches B, so B's own "already has state"
             // precondition is unaffected by setting this up before copy-state is even called.
             val (_, freeze) = ProjectLock
-              .acquire(aaaName, fromPaths.variantBuildDir(aaaName).resolve("classes"), ProjectLock.LockMode.Exclusive, 5.seconds, () => ())
+              .acquire(
+                aaaName,
+                fromPaths.variantBuildDir(aaaName).resolve("classes"),
+                ProjectLock.LockMode.Exclusive,
+                5.seconds,
+                () => (),
+                operation = "test: freeze copy-state read"
+              )
               .allocated
               .unsafeRunSync()
             releaseFreeze = Some(freeze)
@@ -618,7 +626,14 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
                 "have succeeded immediately: "
             ) {
               val outcome = ProjectLock
-                .acquire(coreName, toPaths.variantBuildDir(coreName).resolve("classes"), ProjectLock.LockMode.Exclusive, 300.millis, () => ())
+                .acquire(
+                  coreName,
+                  toPaths.variantBuildDir(coreName).resolve("classes"),
+                  ProjectLock.LockMode.Exclusive,
+                  300.millis,
+                  () => (),
+                  operation = "test: external attempt"
+                )
                 .use(_ => cats.effect.IO.unit)
                 .attempt
                 .unsafeRunSync()
