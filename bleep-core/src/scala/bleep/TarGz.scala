@@ -50,9 +50,15 @@ object TarGz {
     *   directory to extract into (created if needed)
     */
   def unpack(archive: Array[Byte], targetDir: Path): Unit = {
-    // Extract to a temp dir first, then rename for atomicity.
+    // Extract to a temp dir first, then merge for atomicity (see mergeInto below for why "merge" and not "replace").
     // This prevents partial state if the process is killed mid-extraction.
-    val tmpDir = targetDir.resolveSibling(targetDir.getFileName.toString + ".cache-tmp-" + ProcessHandle.current().pid())
+    //
+    // The pid alone is not a unique enough tmp dir name: two archives unpacked concurrently into the SAME `targetDir` by the SAME process — e.g.
+    // RemoteCache's thread pool pulling two sourcegen declarations for one consumer at once — would share one tmp dir and corrupt each other's
+    // extraction. A random component makes every call's tmp dir unique regardless of what else is unpacking into the same destination at the same time.
+    val tmpDir = targetDir.resolveSibling(
+      targetDir.getFileName.toString + ".cache-tmp-" + ProcessHandle.current().pid() + "-" + java.util.UUID.randomUUID()
+    )
     try {
       Files.createDirectories(tmpDir)
       val gzIn = new GZIPInputStream(new ByteArrayInputStream(archive))
@@ -102,23 +108,38 @@ object TarGz {
 
       gzIn.close()
 
-      // Move extracted files into target dir
-      Files.createDirectories(targetDir)
-      scala.util
-        .Using(Files.list(tmpDir)) { stream =>
-          stream.forEach { entry =>
-            val dest = targetDir.resolve(tmpDir.relativize(entry))
-            // Delete existing target if present, then move
-            if (Files.isDirectory(dest)) internal.FileUtils.deleteDirectory(dest)
-            else Files.deleteIfExists(dest)
-            Files.move(entry, dest, java.nio.file.StandardCopyOption.ATOMIC_MOVE): Unit
-          }
-        }
-        .get
+      mergeInto(tmpDir, targetDir)
     } finally
       // Clean up temp dir
       try internal.FileUtils.deleteDirectory(tmpDir)
       catch { case _: Exception => () }
+  }
+
+  /** Move every regular file under `fromDir` to the same relative path under `intoDir`, creating parent directories as needed and overwriting whatever already
+    * sits at that exact destination path — but never touching anything under `intoDir` that isn't the destination of one of `fromDir`'s own files (finding 4).
+    *
+    * The previous version of [[unpack]] deleted each TOP-LEVEL entry under `intoDir` that shared a name with one found in `fromDir` (e.g. the whole
+    * `generated-sources` directory), then moved the freshly-extracted one into its place. An archive scoped to one sourcegen declaration's output only ever
+    * contains that declaration's own sub-path (`generated-sources/<main>/...`), so that delete silently wiped every SIBLING declaration's output, any
+    * pre-existing annotation-processor/KSP output living under that same top-level directory, and anything else not part of this particular archive. Merging
+    * file-by-file instead means unpacking an archive can only ever ADD or OVERWRITE the exact files it contains — never remove something it didn't itself pack.
+    *
+    * This also means a project's ordinary `classes`/`.zinc` pull no longer wholesale-deletes stale `.class` files for sources removed since the archive was
+    * pushed — same trade already accepted for copy-state (D8): the next real compile's own Zinc/ECJ incremental invalidation cleans those up, and deleting
+    * [[bleep.commands.RemoteCache]]'s noop-manifest shortcut (D8, same change) guarantees that next compile is always a real one.
+    */
+  private def mergeInto(fromDir: Path, intoDir: Path): Unit = {
+    Files.createDirectories(intoDir)
+    scala.util
+      .Using(Files.walk(fromDir)) { stream =>
+        stream.toScala(List).filter(Files.isRegularFile(_)).foreach { file =>
+          val dest = intoDir.resolve(fromDir.relativize(file))
+          Files.createDirectories(dest.getParent)
+          Files.deleteIfExists(dest)
+          Files.move(file, dest, java.nio.file.StandardCopyOption.ATOMIC_MOVE): Unit
+        }
+      }
+      .get
   }
 
   /** Resolve one archive entry inside the extraction directory, refusing any name that would land outside it.

@@ -154,4 +154,114 @@ class SourcegenRemoteCacheIT extends IntegrationTestHarness {
       succeed
     } finally FileUtils.deleteDirectory(cacheDir)
   }
+
+  // Finding 4: `TarGz.unpack` used to delete each TOP-LEVEL entry under the destination that shared a name with one in the archive (e.g. the whole
+  // `generated-sources` directory) before moving the freshly-extracted one into its place. An archive scoped to one sourcegen declaration's output only
+  // ever contains that declaration's own sub-path, so pulling it wiped every SIBLING declaration's output and any pre-existing annotation-processor/KSP
+  // output living under that same top-level directory. This reproduces exactly that: two declarations on one consumer, plus pre-existing unrelated output
+  // in the same `generated-sources` tree, and pulls only ONE of the two declarations.
+  private val twoDeclYaml = """projects:
+                 |  a:
+                 |    extends: common
+                 |    sourcegen:
+                 |      - scripts/testscripts.SourceGenA
+                 |      - scripts/testscripts.SourceGenB
+                 |  scripts:
+                 |    extends: common
+                 |    dependencies: build.bleep::bleep-core:${BLEEP_VERSION}
+                 |templates:
+                 |  common:
+                 |    platform:
+                 |      name: jvm
+                 |      jvmRuntimeOptions: -Xmx256m -Xms32m
+                 |    scala:
+                 |      version: 3.9.0
+                 |""".stripMargin
+
+  private val twoDeclSourceGen = """package testscripts
+                      |
+                      |import bleep.*
+                      |import java.nio.file.Files
+                      |
+                      |object SourceGenA extends BleepCodegenScript("SourceGenA") {
+                      |  def run(started: Started, commands: Commands, targets: List[Target], args: List[String]): Unit =
+                      |    targets.foreach { target =>
+                      |      val targetFile = target.sources / "testgenerated" / "GeneratedA.scala"
+                      |      Files.createDirectories(targetFile.getParent)
+                      |      Files.writeString(
+                      |        targetFile,
+                      |        "package testgenerated\n" +
+                      |        "object GeneratedA { val marker = \"" + java.util.UUID.randomUUID().toString + "\" }\n"
+                      |      )
+                      |    }
+                      |}
+                      |
+                      |object SourceGenB extends BleepCodegenScript("SourceGenB") {
+                      |  def run(started: Started, commands: Commands, targets: List[Target], args: List[String]): Unit =
+                      |    targets.foreach { target =>
+                      |      val targetFile = target.sources / "testgenerated" / "GeneratedB.scala"
+                      |      Files.createDirectories(targetFile.getParent)
+                      |      Files.writeString(
+                      |        targetFile,
+                      |        "package testgenerated\n" +
+                      |        "object GeneratedB { val marker = \"" + java.util.UUID.randomUUID().toString + "\" }\n"
+                      |      )
+                      |    }
+                      |}
+                      |""".stripMargin
+
+  integrationTest("remote cache: pulling one sourcegen declaration's output does not delete a sibling declaration's, or pre-existing unrelated output") { ws =>
+    val cacheDir = Files.createTempDirectory("bleep-sourcegen-cache-finding4-")
+    try {
+      ws.yaml(s"remote-cache:\n  uri: ${cacheDir.toUri}\n\n" + twoDeclYaml)
+      ws.file("a/src/scala/test/Main.scala", "package test\nobject Main { def main(args: Array[String]): Unit = () }\n")
+      ws.file("scripts/src/scala/testscripts/SourceGen.scala", twoDeclSourceGen)
+
+      val (started, commands, _) = ws.start()
+      commands.compile(List(a))
+
+      val dirA = started.buildPaths.generatedSourcesDir(a, "testscripts.SourceGenA")
+      val dirB = started.buildPaths.generatedSourcesDir(a, "testscripts.SourceGenB")
+      val fileA = dirA.resolve("testgenerated/GeneratedA.scala")
+      val fileB = dirB.resolve("testgenerated/GeneratedB.scala")
+      assert(Files.exists(fileA), s"generator A should have produced $fileA")
+      assert(Files.exists(fileB), s"generator B should have produced $fileB")
+
+      // Pre-existing, unrelated output in the SAME top-level `generated-sources` directory — simulating an annotation processor or KSP, neither of which
+      // is a `sourcegen:` declaration at all, so nothing in RemoteCache ever packs or unpacks it deliberately. It must simply never be touched.
+      val apDir = started.buildPaths.generatedSourcesDir(a, "annotations")
+      val apFile = apDir.resolve("test/ApGenerated.java")
+      Files.createDirectories(apFile.getParent)
+      val apContent = "package test; class ApGenerated {}"
+      Files.writeString(apFile, apContent)
+
+      val markerA = Files.readString(fileA)
+      val markerB = Files.readString(fileB)
+
+      RemoteCache
+        .Push(projects = Array(a), force = false, allowUnsafeSeeded = false)
+        .run(started)
+        .fold(e => fail(s"push failed: ${e.getMessage}"), identity)
+
+      // Wipe ONLY declaration A's output — B's output and the pre-existing AP output stay exactly as they are, simulating a fresh checkout that already
+      // has B's (and AP's) output but is missing A's.
+      FileUtils.deleteDirectory(dirA)
+      assert(!Files.exists(fileA), "wipe should have removed only A's output")
+      assert(Files.exists(fileB), "sanity: B's output must still be there before the pull")
+      assert(Files.exists(apFile), "sanity: the pre-existing AP output must still be there before the pull")
+
+      RemoteCache.Pull(projects = Array(a), unsafeSeedRef = None).run(started).fold(e => fail(s"pull failed: ${e.getMessage}"), identity)
+
+      assert(Files.exists(fileA), "pull should have restored A's output")
+      assert(Files.readString(fileA) == markerA, "A's restored output must match what was pushed")
+
+      // The actual regression: pulling A must not have wiped B's sibling output or the pre-existing, unrelated AP output.
+      assert(Files.exists(fileB), s"pulling A's declaration must not delete B's sibling output")
+      assert(Files.readString(fileB) == markerB, "B's output must be byte-identical to before the pull — it was never touched, let alone regenerated")
+      assert(Files.exists(apFile), "pulling A's declaration must not delete pre-existing, unrelated annotation-processor output")
+      assert(Files.readString(apFile) == apContent, "pre-existing AP output must be byte-identical to before the pull")
+
+      succeed
+    } finally FileUtils.deleteDirectory(cacheDir)
+  }
 }
