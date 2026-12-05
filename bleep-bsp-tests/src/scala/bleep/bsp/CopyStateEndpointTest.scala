@@ -162,6 +162,9 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
       Files.write(classes.resolve("com/example/Main.class"), s"classbytes-$name".getBytes(StandardCharsets.UTF_8))
       val analysis = paths.zincAnalysisFile(crossName)
       Files.createDirectories(analysis.getParent)
+      // Not a real zip — handleCopyState never parses this file's content (it isn't even a standard zip in
+      // production either, see cloneProject's doc comment), it only clones the bytes, so a fixture using
+      // arbitrary fake content here is faithful to what the handler actually does with it.
       Files.write(analysis, s"analysis-$name".getBytes(StandardCharsets.UTF_8))
       Files.write(analysis.getParent.resolve("noop-manifest.bin"), s"manifest-$name".getBytes(StandardCharsets.UTF_8))
       Files.createDirectories(analysis.getParent.resolve("cache"))
@@ -323,10 +326,11 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
 
       // Freeze copy-state right before it reaches proj-b, by holding proj-b's `from`-side lock
       // exclusively: copy-state's own Shared acquisition there (withFromLock) blocks, but only AFTER
-      // proj-a — alphabetically first — has already been cloned successfully. `to`'s project locks for
-      // BOTH projects are already held at this point too (acquired up front, before any clone — see
-      // `handleCopyState`'s doc comment), which is exactly the real bug's window: proj-a's destination is
-      // already genuinely populated, proj-b's is still just the lock's pre-created empty dir.
+      // proj-a — alphabetically first — has already been cloned successfully and had its own `to`-lock
+      // released again (copy-state is single-phase and per-project now — see `handleCopyState`'s doc
+      // comment). proj-b's `to`-lock, in contrast, IS held at this point: it's acquired right before this
+      // project's own clone attempt, which is exactly the real bug's window — proj-a's destination is
+      // already genuinely populated, proj-b's is still just that lock's pre-created empty dir.
       val (_, release) = ProjectLock
         .acquire(
           project = projB,
@@ -373,4 +377,5 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
       }
     }
   }
+
 }
