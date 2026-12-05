@@ -12,8 +12,11 @@ import java.nio.file.{Files, Path, StandardCopyOption}
   * The format is binary; see `NoopManifestVersion` for evolution. Old versions are treated as cache misses (forces a Zinc round-trip which then writes a fresh
   * manifest).
   *
-  * Lives in `bleep-core` (not `bleep-bsp`) so the remote-cache pull command can regenerate manifests against the local filesystem after extracting an archive
-  * from S3 — turning the first post-pull compile into a true noop hit instead of a Zinc no-op compile.
+  * Lives in `bleep-core` (not `bleep-bsp`) because [[regenerateFromLocal]] is also the one place `ZincBridge`'s own post-compile manifest write goes through —
+  * `bleep-bsp` depends on `bleep-core`, not the other way around. `bleep.commands.RemoteCache` does NOT call this (D8, the
+  * digest/sourcegen/remote-cache/copy-state plan): a pull's or a copy-state clone's first following compile always runs a real Zinc/ECJ incremental check
+  * instead of a regenerated fast-path shortcut, which is also what lets `regenerateFromLocal` decline cleanly (returning `None`, see its doc comment) rather
+  * than ever writing a manifest from a value it couldn't actually determine.
   */
 object NoopManifestStore {
 
@@ -73,13 +76,22 @@ object NoopManifestStore {
     )
   }
 
-  /** As [[statFile]], plus a content hash. Only for source FILES — directories have no content and never take this path. */
-  def statSourceFile(path: Path): FileStatEntry = statFile(path).copy(contentHash = hashContent(path))
+  /** As [[statFile]], plus a content hash. Only for source FILES — directories have no content and never take this path. `None` when [[hashContent]] can't hash
+    * `path` — see that method's doc comment for why that's the one case this doesn't throw.
+    */
+  def statSourceFile(path: Path): Option[FileStatEntry] = hashContent(path).map(h => statFile(path).copy(contentHash = h))
 
   /** FNV-1a over the file's bytes. Not cryptographic: it only has to change when the content does, and a source file we mis-hash costs a recompile, not a wrong
     * answer — zinc still does the real comparison.
+    *
+    * Used only in the noop fast-path's hot comparisons, never to decide whether to trust a result outright — so the one race this is expected to run into (a
+    * dependency recompiling concurrently replaces its own analysis file via atomic rename right as this reads it, or — on the write side,
+    * [[regenerateFromLocal]] — a source vanishing between the caller's walk and this read) is narrowly caught and reported as `None`, exactly the same
+    * one-exception-boundary shape [[bleep.Digests]] uses for its own vanished-file race (`D4`). Every other exception (permission errors, disk errors, a
+    * genuinely corrupt filesystem) propagates as a real throw: silently folding those into the same "couldn't hash it" outcome used to make a real failure
+    * indistinguishable from this one ordinary, expected race — finding 11's `hashContent` returning `0` on *any* exception.
     */
-  def hashContent(path: Path): Long =
+  def hashContent(path: Path): Option[Long] =
     try {
       var h = 0xcbf29ce484222325L
       val prime = 0x100000001b3L
@@ -94,8 +106,8 @@ object NoopManifestStore {
         }
       } finally in.close()
       // Never collide with "not hashed".
-      if (h == 0L) 1L else h
-    } catch { case _: Exception => 0L }
+      Some(if (h == 0L) 1L else h)
+    } catch { case _: java.nio.file.NoSuchFileException => None }
 
   /** Drop source directories that are nested under another source directory. E.g. given {src, src/java}, drop src/java since walking src already covers it. */
   def removeNestedDirs(dirs: Set[Path]): Set[Path] = {
@@ -174,7 +186,11 @@ object NoopManifestStore {
 
   /** Build + write a manifest by stat'ing the local filesystem. Used by both ZincBridge (post-compile) and RemoteCache.Pull (post-extraction).
     *
-    * Returns the constructed manifest so the caller can populate any in-memory cache. No-op on Windows.
+    * Returns the constructed manifest so the caller can populate any in-memory cache. `None` on Windows (no-op, `ctimeAvailable` is false), and also when a
+    * source file or a dependency's analysis file this needs to stat vanishes mid-walk (finding 11: this used to paper over that with a `DepAnalysisStat(0,0)`
+    * sentinel for a missing dependency analysis — now it abandons the whole regeneration instead of writing a manifest built from a known-wrong entry; the
+    * caller already succeeded its compile before calling this, so declining to write a fresh manifest just means the next compile takes the real Zinc path
+    * instead of the fast one, never a wrong answer).
     */
   def regenerateFromLocal(
       analysisFile: Path,
@@ -189,13 +205,17 @@ object NoopManifestStore {
   ): Option[NoopManifest] = {
     if (!ctimeAvailable) return None
 
-    val sourceStats = new java.util.HashMap[Path, FileStatEntry](sourceFiles.length * 2)
+    val sourceStatsBuilder = Map.newBuilder[Path, FileStatEntry]
     var i = 0
     while (i < sourceFiles.length) {
       val path = sourceFiles(i)
-      sourceStats.put(path, statSourceFile(path))
+      statSourceFile(path) match {
+        case Some(stat) => sourceStatsBuilder += path -> stat
+        case None       => return None // vanished between the caller's source walk and this stat — decline this round, see the method doc comment
+      }
       i += 1
     }
+    val sourceStats = sourceStatsBuilder.result()
 
     // Stat source directories and every nested subdirectory — a dir's mtime changes when a
     // file is added/deleted/renamed directly inside it (POSIX), but NOT when something
@@ -206,13 +226,22 @@ object NoopManifestStore {
       .map(dir => dir -> statFile(dir))
       .toMap
 
-    val depStats = dependencyAnalyses.map { case (outputDir, depAnalysisFile) =>
-      val stat =
-        if (Files.exists(depAnalysisFile))
-          DepAnalysisStat(Files.getLastModifiedTime(depAnalysisFile).toMillis, hashContent(depAnalysisFile))
-        else DepAnalysisStat(0L, 0L)
-      outputDir -> stat
+    // `dependencyAnalyses` is already filtered to dependencies whose analysis file existed when the caller built it (see `CompileInputs.dependencyAnalyses`'s
+    // doc comment) — a miss here is that file vanishing in the narrow window since (another recompile's atomic rename, or `bleep clean` racing this one),
+    // not the ordinary "dependency never compiled" case. Either way, there's no sound stat to record, so this abandons the whole regeneration rather than
+    // writing the `DepAnalysisStat(0, 0)` sentinel finding 11 named: that sentinel reads back later as "definitely not hashed", which happened to decline the
+    // fast path safely here, but only by accident — the next bit of code that assumes a recorded stat is a real one would not be so lucky.
+    val depStatsBuilder = Map.newBuilder[Path, DepAnalysisStat]
+    val depIter = dependencyAnalyses.iterator
+    while (depIter.hasNext) {
+      val (outputDir, depAnalysisFile) = depIter.next()
+      if (!Files.exists(depAnalysisFile)) return None
+      hashContent(depAnalysisFile) match {
+        case Some(hash) => depStatsBuilder += outputDir -> DepAnalysisStat(Files.getLastModifiedTime(depAnalysisFile).toMillis, hash)
+        case None       => return None
+      }
     }
+    val depStats = depStatsBuilder.result()
 
     // Stat output directories (outputDir + all subdirs).
     // Directory mtime changes on file add/delete — catches class file deletion cheaply.
@@ -220,10 +249,7 @@ object NoopManifestStore {
       collectDirsRecursively(result.outputDir).map(d => d -> statFile(d)).toMap
 
     val manifest = NoopManifest(
-      sourceStats = {
-        import scala.jdk.CollectionConverters.*
-        sourceStats.asScala.toMap
-      },
+      sourceStats = sourceStats,
       sourceDirStats = sourceDirStatsMap,
       outputDirStats = outputDirStatsMap,
       depAnalysisStats = depStats,

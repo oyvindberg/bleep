@@ -114,7 +114,7 @@ This trades a guarantee for speed. An exact hit is a cache entry produced by com
 
 ### `push` refuses seeded output unless told otherwise
 
-A project pulled via a seed hit is marked (`.zinc/unsafe-seed` in its build directory). `bleep remote-cache push` refuses to publish a marked project under its current digest: publishing it would let every future puller trust an unverified result as a fully verified one, propagating whatever Zinc might have gotten wrong into the one cache everyone else relies on. Pass `--allow-unsafe-seeded` to push anyway, once you've decided that risk is acceptable for your pipeline. The marker is cleared only by `bleep clean`, so it persists across however many ordinary compiles run on top of the seed.
+A project pulled via a seed hit is marked (`.zinc/compiled-from` in its build directory, the same record every real compile writes after finishing). `bleep remote-cache push` refuses to publish a project whose record doesn't prove its classes match the digest they'd be published under — a seed that's never been recompiled, a project compiled before this record existed, or one compiled and then edited without recompiling are all refused the same way. Pass `--allow-unsafe-seeded` to push anyway, once you've decided that risk is acceptable for your pipeline. The mark isn't permanent: the next ordinary compile re-derives the project's current digest and, whether Zinc actually had to recompile it or legitimately found it already up to date, records that digest as verified — clearing the unsafe-seed status without needing `bleep clean` at all. Only a seed that's never been compiled against again stays marked.
 
 ## Trust model
 
