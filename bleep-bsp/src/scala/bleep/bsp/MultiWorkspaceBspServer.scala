@@ -718,7 +718,9 @@ class MultiWorkspaceBspServer(
       (fromPaths, toPaths, projects)
     }
 
-    val lockTimeout = scala.concurrent.duration.FiniteDuration(60, "seconds")
+    // No local timeout here any more — this used to shadow the class-level `lockTimeout` with its own,
+    // shorter `FiniteDuration(60, "seconds")`. Using the same 5-minute `lockTimeout` as every other lock
+    // wait in this class is one less quietly-different timeout to reason about.
 
     def withFromLock[A](fromPaths: BuildPaths, crossName: CrossProjectName)(action: IO[A]): IO[A] =
       ProjectLock
