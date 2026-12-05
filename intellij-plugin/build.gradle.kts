@@ -2,8 +2,8 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("java")
-    id("org.jetbrains.kotlin.jvm") version "2.1.0"
-    id("org.jetbrains.intellij.platform") version "2.10.5"
+    id("org.jetbrains.kotlin.jvm") version "2.4.20"
+    id("org.jetbrains.intellij.platform") version "2.20.1"
 }
 
 group = providers.gradleProperty("pluginGroup").get()
@@ -20,6 +20,8 @@ dependencies {
     intellijPlatform {
         intellijIdea(providers.gradleProperty("platformVersion"))
         bundledPlugins(providers.gradleProperty("platformBundledPlugins").map { it.split(',').map(String::trim).filter { it.isNotEmpty() } })
+        // IntelliJ Platform 2026.3 split these out of the core classpath into opt-in content modules.
+        bundledModules(listOf("intellij.platform.externalSystem", "intellij.platform.externalSystem.impl", "intellij.platform.debugger"))
         plugins(providers.gradleProperty("platformPlugins").map { it.split(',').map(String::trim).filter { it.isNotEmpty() } })
         pluginVerifier()
     }
@@ -49,7 +51,7 @@ intellijPlatform {
         version = providers.gradleProperty("pluginVersion")
 
         ideaVersion {
-            sinceBuild = "253"
+            sinceBuild = "263"
             untilBuild = provider { null }
         }
     }
@@ -73,17 +75,17 @@ intellijPlatform {
 
 tasks {
     wrapper {
-        gradleVersion = "8.13"
+        gradleVersion = "9.9.3"
     }
 
     compileKotlin {
         compilerOptions {
-            jvmTarget.set(JvmTarget.JVM_21)
+            jvmTarget.set(JvmTarget.JVM_25)
         }
     }
 
     compileJava {
-        sourceCompatibility = "21"
-        targetCompatibility = "21"
+        sourceCompatibility = "25"
+        targetCompatibility = "25"
     }
 }

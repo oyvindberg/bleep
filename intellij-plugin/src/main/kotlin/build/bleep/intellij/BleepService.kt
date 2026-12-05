@@ -5,6 +5,7 @@ import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DataContext
 import com.intellij.openapi.actionSystem.Presentation
+import com.intellij.openapi.actionSystem.ex.ActionUtil
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
@@ -582,7 +583,7 @@ class BleepService(private val project: Project) : Disposable {
                         }
                     }
                     val event = AnActionEvent.createFromAnAction(action, null, "", dataContext)
-                    action.actionPerformed(event)
+                    ActionUtil.performAction(action, event)
                     actionInvoked = true
                     bspStatus = BspStatus.CONNECTED
                     onComplete(true, null)
