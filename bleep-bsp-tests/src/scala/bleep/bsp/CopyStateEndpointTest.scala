@@ -62,7 +62,15 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
   }
 
   private class Fixture {
-    private val logger = Loggers.stderr(LogPatterns.logFile)
+    // Zipped with a storing logger so this suite can assert on completion/failure logging (what a real
+    // deploy would read off stderr, we instead read back in memory) without losing the normal stderr
+    // output every other test here already relies on for debugging a failure.
+    private val storingLogger = Loggers.storing()
+    private val logger: ryddig.Logger = Loggers.stderr(LogPatterns.logFile).zipWith(storingLogger)
+
+    /** Plain-text (ANSI stripped) rendering of every message logged during this fixture's lifetime, in order. */
+    def loggedMessages: List[String] = storingLogger.underlying.toList.map(_.message.plainText)
+
     private val toServer = new InMemoryPipe
     private val toClient = new InMemoryPipe
     private val clientToServer = toServer.out
@@ -162,6 +170,9 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
       Files.write(classes.resolve("com/example/Main.class"), s"classbytes-$name".getBytes(StandardCharsets.UTF_8))
       val analysis = paths.zincAnalysisFile(crossName)
       Files.createDirectories(analysis.getParent)
+      // Not a real zip — handleCopyState never parses this file's content (it isn't even a standard zip in
+      // production either, see cloneProject's doc comment), it only clones the bytes, so a fixture using
+      // arbitrary fake content here is faithful to what the handler actually does with it.
       Files.write(analysis, s"analysis-$name".getBytes(StandardCharsets.UTF_8))
       Files.write(analysis.getParent.resolve("noop-manifest.bin"), s"manifest-$name".getBytes(StandardCharsets.UTF_8))
       Files.createDirectories(analysis.getParent.resolve("cache"))
@@ -323,10 +334,11 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
 
       // Freeze copy-state right before it reaches proj-b, by holding proj-b's `from`-side lock
       // exclusively: copy-state's own Shared acquisition there (withFromLock) blocks, but only AFTER
-      // proj-a — alphabetically first — has already been cloned successfully. `to`'s project locks for
-      // BOTH projects are already held at this point too (acquired up front, before any clone — see
-      // `handleCopyState`'s doc comment), which is exactly the real bug's window: proj-a's destination is
-      // already genuinely populated, proj-b's is still just the lock's pre-created empty dir.
+      // proj-a — alphabetically first — has already been cloned successfully and had its own `to`-lock
+      // released again (copy-state is single-phase and per-project now — see `handleCopyState`'s doc
+      // comment). proj-b's `to`-lock, in contrast, IS held at this point: it's acquired right before this
+      // project's own clone attempt, which is exactly the real bug's window — proj-a's destination is
+      // already genuinely populated, proj-b's is still just that lock's pre-created empty dir.
       val (_, release) = ProjectLock
         .acquire(
           project = projB,
@@ -370,6 +382,22 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
 
       withClue("retrying after the cleanup must succeed exactly as if the failed attempt had never happened: ") {
         result(f.copyState(from, to)).projects shouldBe List("proj-a", "proj-b")
+      }
+    }
+  }
+
+  test("logs completion, with project/byte counts, for a normal run") {
+    withServer { f =>
+      val from = workspace("proj-a", "proj-b")
+      val to = freshWorkspace()
+
+      result(f.copyState(from, to)).projects shouldBe List("proj-a", "proj-b")
+
+      withClue(
+        "the unsettled copy-state-hangs-behind-running-test report had nothing server-side to read after the fact either way; a successful run must now " +
+          s"leave a completion line behind so a future hang (or its absence) is diagnosable. Logged: ${f.loggedMessages.mkString(" | ")}"
+      ) {
+        f.loggedMessages.exists(_.contains("copy-state completed")) shouldBe true
       }
     }
   }

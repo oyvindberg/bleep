@@ -1,7 +1,7 @@
 package bleep.bsp
 
 import bleep.ProjectLock
-import bleep.analysis.{deleteRecursively, BspTestBuild, BspTestHarness, CompilerResolver, NoopManifestStore, ScalaConfig}
+import bleep.analysis.{deleteRecursively, BspTestBuild, BspTestHarness, CompilerResolver, ScalaConfig}
 import bleep.bsp.protocol.{BleepServerAdmin, CopyStateResponse}
 import bleep.model
 import cats.effect.unsafe.implicits.global
@@ -243,21 +243,13 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
           }
           val toPaths = bleep.BuildPaths(wsB, bleep.BuildLoader.find(wsB), model.BuildVariant.Normal)
           withClue(
-            "A's own noop-manifest.bin must never be inherited verbatim — it would validate against A's paths and fake a noop. Regenerating one for `app` " +
-              "specifically must also fail: its rebased source content (B's original App.scala) does not match what A's manifest recorded (B's App.scala " +
-              "plus the marker edit) — exactly the divergence the regeneration's content re-verification exists to catch: "
+            "A's own noop-manifest.bin must never be inherited verbatim — it would validate against A's paths and fake a noop. D8 deleted copy-state's " +
+              "post-clone manifest regeneration entirely, so NEITHER project gets a fresh one written at this point either — the only thing left that " +
+              "writes a manifest is a real compile's own post-success save, which hasn't run yet: "
           ) {
             Files.exists(toPaths.zincDir(model.CrossProjectName.fromString("app").get).resolve("noop-manifest.bin")) shouldBe false
+            Files.exists(toPaths.zincDir(model.CrossProjectName.fromString("core").get).resolve("noop-manifest.bin")) shouldBe false
           }
-          // ctimeAvailable is false on Windows (Java can't read `unix:ctime` there), which disables the whole
-          // manifest mechanism by design — see NoopManifestStore.ctimeAvailable — so no manifest is ever written
-          // there, for `core` either. Precedent: RemoteCacheIT/LocalDirCacheIT guard the same assertion the same way.
-          if (NoopManifestStore.ctimeAvailable)
-            withClue(
-              "but `core`'s source is identical between A and B, so a freshly regenerated manifest for it must exist — proving this isn't just \"never write one\": "
-            ) {
-              Files.exists(toPaths.zincDir(model.CrossProjectName.fromString("core").get).resolve("noop-manifest.bin")) shouldBe true
-            }
 
           // Captured AFTER the copy: any rewrite by B's compile moves the mtime past this.
           val coreMtimeAfterCopy = Files.getLastModifiedTime(coreClass(wsB))
@@ -370,17 +362,13 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
         BspTestHarness.withProjects(wsB, configsWithSourceRoot(wsB)) { client =>
           copyState(client, wsA, wsB).projects shouldBe List("app", "core")
 
-          val toPaths = bleep.BuildPaths(wsB, bleep.BuildLoader.find(wsB), model.BuildVariant.Normal)
-          // See the same guard above: ctimeAvailable is false on Windows by design, so neither manifest is ever written there.
-          if (NoopManifestStore.ctimeAvailable)
-            withClue(
-              "both projects' sources are byte-identical between A and B, so copy-state's manifest regeneration must succeed for both — rebased to B's own " +
-                "absolute paths, not inherited verbatim from A's. This is what lets the compile below skip zinc's own invalidation entirely, rather than " +
-                "merely surviving it: "
-            ) {
-              Files.exists(toPaths.zincDir(model.CrossProjectName.fromString("core").get).resolve("noop-manifest.bin")) shouldBe true
-              Files.exists(toPaths.zincDir(model.CrossProjectName.fromString("app").get).resolve("noop-manifest.bin")) shouldBe true
-            }
+          withClue(
+            "D8 deleted copy-state's manifest regeneration — neither project has a manifest at this point, regardless of how identical their sources are: "
+          ) {
+            val toPaths = bleep.BuildPaths(wsB, bleep.BuildLoader.find(wsB), model.BuildVariant.Normal)
+            Files.exists(toPaths.zincDir(model.CrossProjectName.fromString("core").get).resolve("noop-manifest.bin")) shouldBe false
+            Files.exists(toPaths.zincDir(model.CrossProjectName.fromString("app").get).resolve("noop-manifest.bin")) shouldBe false
+          }
 
           val coreMtimeAfterCopy = Files.getLastModifiedTime(coreClass(wsB))
           val coreBytesAfterCopy = Files.readAllBytes(coreClass(wsB))
@@ -410,15 +398,17 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
     }
   }
 
-  /** Regression test for a real bug: `copyProject` called `regenerateFromCopy` BEFORE cloning `generated-sources`/`generated-resources` into `to`. A project
-    * with a sourcegen step records its generated files in the manifest exactly like a hand-written source — so at the moment regeneration ran, those files were
-    * not yet on `to`'s disk, the content check saw them as missing, and regeneration declined. The decline is never unsafe (it just forces a real Zinc
-    * round-trip instead of a noop), which is exactly why the two dirty-parent tests above — whose projects have no generated sources — never caught it.
+  /** Regression test for a real bug, now moot by construction rather than fixed: `copyProject` used to call `regenerateFromCopy` BEFORE cloning
+    * `generated-sources`/`generated-resources` into `to`. A project with a sourcegen step records its generated files in the manifest exactly like a
+    * hand-written source — so at the moment regeneration ran, those files were not yet on `to`'s disk, the content check saw them as missing, and regeneration
+    * declined (never unsafe — it just forced a real Zinc round-trip instead of a noop). D8 deleted the regeneration step entirely, so there is no ordering
+    * between "clone generated-sources" and "regenerate a manifest" left to get wrong. What this test still verifies: `cloneProject` clones generated
+    * sources/resources for every project regardless of the two dirty-parent tests above never exercising them (neither has generated sources), and zinc's own
+    * real invalidation — the only mechanism left — still correctly noops a project whose cloned generated source didn't change.
     *
-    * Nothing here is dirty: `core`'s generated source is byte-identical in A and B (copy-state clones it verbatim). If the ordering fix holds, `core` must noop
-    * in B same as `app` does, not just compile successfully.
+    * Nothing here is dirty: `core`'s generated source is byte-identical in A and B (copy-state clones it verbatim).
     */
-  test("generated sources: a project with sourcegen-style generated sources still gets a regenerated manifest after copy-state") {
+  test("generated sources: a project with sourcegen-style generated sources clones correctly and still noops on B's first real compile") {
     failAfter(Span(300, Seconds)) {
       val wsA = createWorkspace("copy-state-gensrc-a-")
       val wsB = createWorkspace("copy-state-gensrc-b-")
@@ -445,14 +435,11 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
           copyState(client, wsA, wsB).projects shouldBe List("app", "core")
 
           val toPaths = bleep.BuildPaths(wsB, bleep.BuildLoader.find(wsB), model.BuildVariant.Normal)
-          // See the same guard above: ctimeAvailable is false on Windows by design, so no manifest is ever written there.
-          if (NoopManifestStore.ctimeAvailable)
-            withClue(
-              "core's generated source is byte-identical between A and B (cloned verbatim), so copy-state's manifest regeneration must succeed for it too — " +
-                "even though, at the moment regeneration runs, it must look past the fact that the clone of generated-sources needs to have already happened: "
-            ) {
-              Files.exists(toPaths.zincDir(crossName).resolve("noop-manifest.bin")) shouldBe true
-            }
+          withClue("core's generated source must actually have been cloned onto B's disk — not just its classes, which depend on it having been: ") {
+            Files.exists(
+              toPaths.generatedSourcesDir(crossName, "fake-sourcegen").resolve("Generated.scala")
+            ) shouldBe true
+          }
 
           val coreMtimeAfterCopy = Files.getLastModifiedTime(coreClass(wsB))
           val coreBytesAfterCopy = Files.readAllBytes(coreClass(wsB))
@@ -463,11 +450,68 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
           }
 
           withClue(
-            "LOAD-BEARING: core's generated source never changed between A and B, so it must noop. If the manifest regeneration wrongly declined (the " +
-              "ordering bug), B pays a real Zinc round-trip here instead: "
+            "LOAD-BEARING: core's generated source never changed between A and B, so zinc's own real invalidation — the only mechanism left after D8 — " +
+              "must still noop it, the same as it would for a hand-written source: "
           ) {
             Files.getLastModifiedTime(coreClass(wsB)) shouldBe coreMtimeAfterCopy
             Files.readAllBytes(coreClass(wsB)) shouldBe coreBytesAfterCopy
+          }
+        }
+      } finally {
+        deleteRecursively(wsA)
+        deleteRecursively(wsB)
+      }
+    }
+  }
+
+  /** D8 deleted copy-state's own manifest regeneration, which was the one place in this handler that ever read a `from` analysis file's own content before
+    * trusting it. `cloneProject` itself (see its doc comment) does not, and deliberately doesn't, validate a `from` analysis file before cloning it — a MISSING
+    * one is the ordinary state of an uncompiled or Kotlin project, and the file isn't even a standard zip, so there's no cheap way to detect corruption without
+    * re-deserializing it the way `ZincBridge` already does on load.
+    *
+    * This test proves that's actually safe, not just "probably fine": `core`'s inherited analysis is deleted outright, `app`'s is overwritten with garbage
+    * bytes, copy-state still clones both projects without complaint (nothing here is copy-state's problem to catch), and B's first real compile must still (1)
+    * succeed — not crash on the corrupt bytes — and (2) actually rewrite BOTH classfiles from scratch, proving `ZincBridge`'s own "no analysis" and "corrupt
+    * analysis" recovery paths kicked in — a silently-propagated bad clone would instead either fail the compile outright or, worse, trust the inherited
+    * classfile as if it were still valid.
+    */
+  test("missing or corrupt analysis in `from`: copy-state clones it as-is, and B's first real compile self-heals loudly rather than trusting it") {
+    failAfter(Span(300, Seconds)) {
+      val wsA = createWorkspace("copy-state-badanalysis-a-")
+      val wsB = createWorkspace("copy-state-badanalysis-b-")
+      try {
+        BspTestHarness.withProjects(wsA, configs(wsA)) { client =>
+          client.initialize()
+          compileAll(client) shouldBe 1
+        }
+
+        val coreName = model.CrossProjectName.fromString("core").get
+        val appName = model.CrossProjectName.fromString("app").get
+        val fromPaths = bleep.BuildPaths(wsA, bleep.BuildLoader.find(wsA), model.BuildVariant.Normal)
+        Files.delete(fromPaths.zincAnalysisFile(coreName))
+        Files.write(fromPaths.zincAnalysisFile(appName), "not an analysis, just garbage bytes".getBytes(StandardCharsets.UTF_8))
+
+        BspTestHarness.withProjects(wsB, configs(wsB)) { client =>
+          withClue("copy-state itself must not refuse or choke on a missing/corrupt `from` analysis file — that's not its problem to catch: ") {
+            copyState(client, wsA, wsB).projects shouldBe List("app", "core")
+          }
+
+          // Captured AFTER the copy, BEFORE any compile: a real rebuild must move both past this.
+          val coreMtimeAfterCopy = Files.getLastModifiedTime(coreClass(wsB))
+          val appMtimeAfterCopy = Files.getLastModifiedTime(appClass(wsB))
+
+          client.initialize()
+          withClue("B's compile must succeed despite the inherited corruption/absence — a crash here would mean the bad state propagated, just loudly: ") {
+            compileAll(client) shouldBe 1
+          }
+
+          withClue(
+            "LOAD-BEARING: both classfiles must actually have been rewritten — ZincBridge's own \"no analysis\" (core) and \"corrupt analysis\" (app) " +
+              "recovery paths must have kicked in and forced a clean rebuild of each, rather than a noop silently trusting an inherited classfile with no " +
+              "(or garbage) analysis behind it: "
+          ) {
+            Files.getLastModifiedTime(coreClass(wsB)) should not be coreMtimeAfterCopy
+            Files.getLastModifiedTime(appClass(wsB)) should not be appMtimeAfterCopy
           }
         }
       } finally {
@@ -557,23 +601,20 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
       |class Aaa { def aaaValue: Int = 1 }
       |""".stripMargin
 
-  /** Regression test for a real bug: `handleCopyState` took a lock only on `from` (Shared, blocking writers there), never on `to` — the clone and manifest
-    * regeneration ran against the destination with no protection at all, on the sole assumption that "`to` has typically never connected". Nothing enforced
-    * that assumption.
+  /** Regression test for a real bug — `handleCopyState` used to take a lock only on `from` (Shared, blocking writers there), never on `to`, so the clone ran
+    * against the destination with no protection at all, on the sole assumption that "`to` has typically never connected". Nothing enforced that assumption. The
+    * fix (predating D8) added an Exclusive `to`-side lock per project.
     *
-    * The fix acquires every project's `to`-side Exclusive lock UP FRONT, before touching `from` at all, and holds all of them for copy-state's entire duration
-    * (see `handleCopyState`'s doc comment — this is what makes the clone-then-regenerate split safe without reintroducing the ordering bug the split exists to
-    * fix). That ordering means the usual "pre-stage an external lock on `to`, then call copy-state" trick no longer sets up a race: nothing can take any of
-    * `to`'s locks before copy-state itself does, and pre-taking one first trips `to`'s own "already has state" precondition anyway, since acquiring a lock
-    * pre-creates the directory it locks (see `ProjectLock.acquire`, and CloneDir's own "must not exist" check that `isEmptyDir` works around for this exact
-    * reason).
+    * D8 changed how long that lock is held, though: there is no second manifest-regeneration phase left to protect across (see `handleCopyState`'s doc
+    * comment), so a project's `to`-lock is now acquired right before, and released right after, THAT project's own clone — not up front for every project, held
+    * for the whole call. This test pins the new, narrower guarantee from both directions, using `aaa`/`app`/`core` processed in that alphabetical order:
     *
-    * So this test verifies the thing that actually changed, from the other direction: while copy-state is frozen reading `aaa` from A — a dummy project,
-    * alphabetically first, that never touches B at all — every one of B's project locks, `core`'s included, must ALREADY be held, because copy-state acquires
-    * them all before it ever reads anything from A. An external attempt to take `core`'s lock in B at that moment must fail outright, not merely wait: before
-    * the destination lock existed, it would have succeeded immediately.
+    *   1. While copy-state is frozen reading `core` from A (the LAST project), `aaa` and `app` — already fully cloned into B — must have their `to`-side locks
+    *      FREE again: an external attempt to take `app`'s lock in B must succeed immediately, proving the lock didn't outlive its own project's clone.
+    *   1. At that same moment, `core`'s own `to`-side lock in B must still be held: an external attempt to take it must fail outright (not merely wait),
+    *      proving the destination is still actively protected while ITS clone is in flight — the original bug this test exists for is still caught.
     */
-  test("destination lock: every one of `to`'s project locks is held up front, for copy-state's entire duration") {
+  test("destination lock: a project's own lock is held only while it's being cloned, then released — not up front for every project") {
     failAfter(Span(300, Seconds)) {
       val wsA = createWorkspace("copy-state-dest-lock-a-")
       val wsB = createWorkspace("copy-state-dest-lock-b-")
@@ -593,17 +634,17 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
         BspTestHarness.withProjects(wsB, configsWithDummyFirst(wsB)) { client =>
           val fromPaths = bleep.BuildPaths(wsA, bleep.BuildLoader.find(wsA), model.BuildVariant.Normal)
           val toPaths = bleep.BuildPaths(wsB, bleep.BuildLoader.find(wsB), model.BuildVariant.Normal)
-          val aaaName = model.CrossProjectName.fromString("aaa").get
+          val appName = model.CrossProjectName.fromString("app").get
           val coreName = model.CrossProjectName.fromString("core").get
 
           var releaseFreeze: Option[cats.effect.IO[Unit]] = None
           try {
-            // Freeze copy-state reading `aaa` from A — never touches B, so B's own "already has state"
-            // precondition is unaffected by setting this up before copy-state is even called.
+            // Freeze copy-state reading `core` from A — the LAST project alphabetically, so by the time copy-state
+            // is stuck here, `aaa` and `app` have already been fully cloned into B and had their `to`-locks released.
             val (_, freeze) = ProjectLock
               .acquire(
-                aaaName,
-                fromPaths.variantBuildDir(aaaName).resolve("classes"),
+                coreName,
+                fromPaths.variantBuildDir(coreName).resolve("classes"),
                 ProjectLock.LockMode.Exclusive,
                 5.seconds,
                 () => (),
@@ -615,15 +656,33 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
 
             val copyStateResult: Future[CopyStateResponse] = Future(copyState(client, wsA, wsB))(using ExecutionContext.global)
             Thread.sleep(500)
-            withClue("setup check: copy-state must still be frozen reading A's `aaa`, held externally above: ") {
+            withClue("setup check: copy-state must still be frozen reading A's `core`, held externally above: ") {
               intercept[TimeoutException](Await.result(copyStateResult, 50.millis))
             }
 
             withClue(
-              "LOAD-BEARING: copy-state acquires every project's `to`-side lock up front, before reading anything from A — so `core`'s lock in B must " +
-                "already be held right now, even though copy-state hasn't cloned a single byte yet. An external attempt to take it must fail outright " +
-                "(not merely wait past this short timeout): before the destination lock existed, nothing in `to` was ever locked at all, and this would " +
-                "have succeeded immediately: "
+              "`app` was already cloned into B before copy-state ever reached `core`, and its `to`-lock must have been released again right after — an " +
+                "external attempt to take it now must succeed promptly, not wait out even a short timeout: "
+            ) {
+              val outcome = ProjectLock
+                .acquire(
+                  appName,
+                  toPaths.variantBuildDir(appName).resolve("classes"),
+                  ProjectLock.LockMode.Exclusive,
+                  5.seconds,
+                  () => (),
+                  operation = "test: external attempt"
+                )
+                .use(_ => cats.effect.IO.unit)
+                .attempt
+                .unsafeRunSync()
+              outcome shouldBe Right(())
+            }
+
+            withClue(
+              "LOAD-BEARING: `core`'s own `to`-lock in B must still be held right now — its clone is the one copy-state is mid-flight on. An external " +
+                "attempt to take it must fail outright (not merely wait past this short timeout), proving the destination is still protected during its " +
+                "own clone even though no later phase needs the lock anymore: "
             ) {
               val outcome = ProjectLock
                 .acquire(

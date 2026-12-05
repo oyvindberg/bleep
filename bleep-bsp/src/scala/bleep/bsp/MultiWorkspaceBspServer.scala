@@ -642,27 +642,32 @@ class MultiWorkspaceBspServer(
     cancelAllActiveRequests()
   }
 
-  /** Copy compiled state from workspace `from` into a freshly created worktree `to`, under the same per-project locks compiles take, in two passes over every
-    * project: clone everything first, then regenerate every manifest — never interleaved per project. The reason is dependencies: `regenerateFromCopy` needs a
-    * dependency's own analysis file already sitting on `to`'s disk, but projects are enumerated from disk and sorted by name (`.sortBy(_.value)`, same as
-    * [[validated]] below), not topologically — there's no resolved build here to sort by. A single pass of "clone, then immediately regenerate, per project"
-    * would silently lose the fast path for any project whose dependency happens to sort after it alphabetically (`app` depending on `core` is exactly this —
-    * not a rare case, just whatever two names happen to collide with dependency order). Splitting into two full passes removes the ordering dependency
-    * entirely: by the time phase two regenerates anything, phase one has already cloned every project, dependencies included.
+  /** Copy compiled state from workspace `from` into a freshly created worktree `to`, one project at a time, under the same per-project locks compiles take.
     *
-    * Locking follows the same split. Each project's Exclusive lock on `to` is acquired once, up front, and held across BOTH phases for that project — `to` "has
-    * typically never connected", but nothing besides this lock actually enforces that, and nobody else should legitimately be touching `to` during copy-state
-    * anyway, so holding it the whole time costs nothing real. Without it, a client racing to connect to `to` the instant it exists — an eager IDE build, a
-    * second concurrent copy-state call — could start a real compile of the exact project this handler is mid-clone for, interleaving writes with
-    * `CloneDir.clone` and letting `regenerateFromCopy` stat/hash a half-cloned, half-compiled directory as if it were trustworthy. Each project's Shared lock
-    * on `from` (which blocks writers but not other readers there), by contrast, is acquired and released separately in each phase — just long enough to read
-    * what that phase needs — so an unrelated compile of an ALREADY-cloned project in `from` is never blocked by copy-state's own total duration.
+    * For each project (enumerated from disk, sorted alphabetically — see [[validated]] below): acquire `to`'s Exclusive lock, then `from`'s Shared lock (blocks
+    * writers there but not other readers), clone that project's classes directories, zinc analysis, and generated sources/resources, then release both locks
+    * before moving on to the next project. A project's `to`-lock never outlives its own clone — nothing left in this handler needs it to.
     *
-    * Per project: the classes directories, the zinc analysis, and the generated sources/resources are cloned. `noop-manifest.bin` itself is never cloned
-    * verbatim — its keys are absolute paths into `from`, and a copied manifest validates successfully against those paths, yielding a false noop that points
-    * `to` at `from`'s classes. Instead, a fresh one is regenerated for `to` ([[bleep.analysis.NoopManifestStore.regenerateFromCopy]]), rebased from `from`'s
-    * own manifest after re-verifying every source file's content — safe without resolving a build, and the reason the target's first compile is normally a true
-    * noop hit rather than one real zinc round-trip per project. `.zinc/cache`, `ksp/` and `.bleep-lock` are also skipped: caches regenerate, and a lock file
+    * That is narrower than this handler used to be. It previously ran a SECOND pass after cloning every project: regenerating a noop-manifest for each one,
+    * rebased from `from`'s own and re-verified against `to`'s disk (`bleep.analysis.NoopManifestStore.regenerateFromCopy`, deleted — see the digest/
+    * sourcegen/remote-cache/copy-state plan's decision D8), so `to`'s first compile could be a fast noop hit instead of a real Zinc/ECJ round-trip. That
+    * mechanism needed every dependency's own analysis file already cloned before it ran for ANY project — enumeration here is alphabetical, not topological, so
+    * a single "clone, then immediately regenerate" pass per project could reach a project before its dependency — which is why every project's `to`-lock used
+    * to be held across BOTH phases, for the whole handler's duration. With the regeneration step gone, there is no second phase left to protect a lock across:
+    * `to`'s first real compile after any copy now always takes one real, correct incremental Zinc/ECJ pass instead of a specialized shortcut — slower on that
+    * first compile, not less correct, since the shortcut was already designed to decline (write nothing, fall through to a real round-trip) the instant
+    * anything about it couldn't be verified. Every copy now simply always takes the path that mechanism already fell back to whenever it didn't trust itself.
+    *
+    * Neither a MISSING nor a CORRUPT `from`-side zinc analysis is specially detected here before cloning, deliberately: this handler has no resolved build (so
+    * it cannot tell "legitimately never compiled, or Kotlin — no `analysis.zip` at all, see decision D7 in the same plan" from "actually broken"), and the file
+    * isn't even a standard zip to begin with (`sbt.internal.inc.consistent.ConsistentFileAnalysisStore`'s own binary format) — there is no cheap way to
+    * validate it here without re-deserializing it the way `ZincBridge` already does on load. Both cases self-heal correctly, loudly, on `to`'s first real
+    * compile instead: `ZincBridge`'s own "no analysis but old class files exist" path (missing analysis) and "corrupt analysis detected" path (a
+    * present-but-unreadable one) each log clearly and fall back to a clean rebuild — they just don't get to skip that first compile the way a verified clone
+    * would have.
+    *
+    * `noop-manifest.bin` itself is never cloned — its keys are absolute paths into `from`, and a copied manifest validates successfully against those paths,
+    * yielding a false noop that points `to` at `from`'s classes. `.zinc/cache`, `ksp/` and `.bleep-lock` are also skipped: caches regenerate, and a lock file
     * must never be inherited.
     *
     * Projects are enumerated from disk, not from a resolved build — the daemon needs neither workspace's build to be loaded, and `to` has typically never
@@ -719,8 +724,10 @@ class MultiWorkspaceBspServer(
     }
 
     // No local timeout here any more — this used to shadow the class-level `lockTimeout` with its own,
-    // shorter `FiniteDuration(60, "seconds")`. Using the same 5-minute `lockTimeout` as every other lock
-    // wait in this class is one less quietly-different timeout to reason about.
+    // shorter `FiniteDuration(60, "seconds")`. Using the same 5-minute `lockTimeout` (D9) as every other
+    // lock wait in this class is one less quietly-different timeout to reason about — and there was no
+    // completion or failure logging below to explain a timeout after the fact either way, which is exactly
+    // what left the `copy-state-hangs-behind-running-test` report unsettled.
 
     def withFromLock[A](fromPaths: BuildPaths, crossName: CrossProjectName)(action: IO[A]): IO[A] =
       ProjectLock
@@ -734,8 +741,8 @@ class MultiWorkspaceBspServer(
         )
         .use(_ => action)
 
-    // Held for a project's entire two-phase handling (both clone and regenerate), not just one read — see
-    // the doc comment above on why `to` needs locking out for longer than `from` does.
+    // Held only across this project's own clone, not past it — see the doc comment above on why there's
+    // no longer a second phase to protect a lock across.
     def toLock(toPaths: BuildPaths, crossName: CrossProjectName): cats.effect.Resource[IO, Unit] =
       ProjectLock
         .acquire(
@@ -773,9 +780,12 @@ class MultiWorkspaceBspServer(
         dirBytes(dest)
       } else 0L
 
-    /** Phase one: clones one project's state and returns the logical bytes that landed (apparent file sizes of the cloned trees — a metadata-only walk, the
-      * clone itself shares blocks on APFS). Counted on the destination, so the number reports what the new worktree actually starts with. Never touches the
-      * noop-manifest — that is phase two, [[regenerateManifest]], run only after every project here has finished.
+    /** Clones one project's state — the classes directories, the zinc analysis, and the generated sources/resources — and returns the logical bytes that landed
+      * (apparent file sizes of the cloned trees — a metadata-only walk, the clone itself shares blocks on APFS). Counted on the destination, so the number
+      * reports what the new worktree actually starts with. Never touches the noop-manifest; see the doc comment on `handleCopyState` for why there's no
+      * manifest regeneration left to do here at all, and no content-level validation of `from`'s analysis file either (that file isn't even a standard zip —
+      * `sbt.internal.inc.consistent.ConsistentFileAnalysisStore`'s own binary format, not `java.util.zip` — so this handler has no cheap, correct way to
+      * sanity-check it without re-deserializing it the way `ZincBridge` already does. `ZincBridge` is the one place that both needs to and already does).
       */
     def cloneProject(fromPaths: BuildPaths, toPaths: BuildPaths, crossName: CrossProjectName): Long = {
       val srcVariantDir = fromPaths.variantBuildDir(crossName)
@@ -803,54 +813,48 @@ class MultiWorkspaceBspServer(
       variantBytes + generatedBytes
     }
 
-    /** Phase two, run for every project only after [[cloneProject]] has run for every project (see the doc comment on `handleCopyState`): regenerate a
-      * noop-manifest for `to`, rebased from `from`'s own — the same idea RemoteCache.Pull already uses after extracting a cache archive, so the first compile
-      * here can be a true noop hit instead of a real Zinc round-trip per project. Safe without a resolved build (this handler loads neither workspace's):
-      * bleep.analysis.NoopManifestStore.regenerateFromCopy re-verifies every source file's content before trusting anything, and returns None — writing nothing
-      * — the moment that check fails, degrading to exactly today's behavior. Never let a failure here (missing analysis, corrupt manifest, anything) fail the
-      * copy itself — the manifest is purely an optimization.
-      */
-    def regenerateManifest(fromPaths: BuildPaths, toPaths: BuildPaths, crossName: CrossProjectName): Unit = {
-      val srcVariantDir = fromPaths.variantBuildDir(crossName)
-      val destVariantDir = toPaths.variantBuildDir(crossName)
-      try {
-        val fromAnalysisFile = srcVariantDir.resolve(".zinc").resolve("analysis.zip")
-        val toAnalysisFile = destVariantDir.resolve(".zinc").resolve("analysis.zip")
-        if (Files.isRegularFile(toAnalysisFile))
-          bleep.analysis.NoopManifestStore.regenerateFromCopy(fromAnalysisFile, fromPaths.buildDir, toAnalysisFile, toPaths.buildDir): Unit
-      } catch {
-        case e: Exception =>
-          logger.withContext("project", crossName.value).withContext("exception", e.toString).debug("could not regenerate noop manifest after copy-state")
-      }
-    }
-
     IO.blocking(validated).flatMap { case (fromPaths, toPaths, projects) =>
-      val allToLocks: cats.effect.Resource[IO, Unit] =
-        projects.foldLeft(cats.effect.Resource.pure[IO, Unit](()))((acc, crossName) => acc.flatMap(_ => toLock(toPaths, crossName)))
-
-      allToLocks
-        .use { _ =>
-          projects
-            .foldLeft(IO.pure((List.empty[String], 0L))) { case (acc, crossName) =>
-              acc.flatMap { case (copied, bytes) =>
-                withFromLock(fromPaths, crossName)(IO.blocking(cloneProject(fromPaths, toPaths, crossName)))
-                  .map(projectBytes => (crossName.value :: copied, bytes + projectBytes))
-              }
-            }
-            .flatTap { _ =>
-              projects.foldLeft(IO.unit)((acc, crossName) =>
-                acc >> withFromLock(fromPaths, crossName)(IO.blocking(regenerateManifest(fromPaths, toPaths, crossName)))
-              )
-            }
+      projects
+        .foldLeft(IO.pure((List.empty[String], 0L))) { case (acc, crossName) =>
+          acc.flatMap { case (copied, bytes) =>
+            toLock(toPaths, crossName)
+              .use(_ => withFromLock(fromPaths, crossName)(IO.blocking(cloneProject(fromPaths, toPaths, crossName))))
+              .map(projectBytes => (crossName.value :: copied, bytes + projectBytes))
+          }
         }
-        // A failure partway through phase one (e.g. the clone subprocess for one project dying) otherwise leaves
+        // A failure partway through (e.g. the clone subprocess for one project dying) otherwise leaves
         // `toPaths.projectsDir` populated with whatever got cloned before the error — an empty or half-filled
         // `builds/normal` for the project that failed, fully-cloned state for whichever ran before it. That trips
         // the `Files.exists(toPaths.projectsDir)` freshness check above on every retry, permanently, even though
         // the attempt that created it never succeeded. Wipe it on any error so a failed copy-state leaves `to`
         // exactly as fresh as it found it; the original failure still propagates unchanged — this is cleanup, not
-        // a fallback.
-        .onError { case _ => IO.blocking(bleep.internal.FileUtils.deleteDirectory(toPaths.projectsDir)) }
+        // a fallback. Logged before the wipe so a failure is diagnosable from the server side, not just whatever
+        // message reached the client.
+        .onError { case e =>
+          IO(
+            logger
+              .withContext("from", fromPaths.buildDir)
+              .withContext("to", toPaths.buildDir)
+              .withContext("exception", e.toString)
+              .warn("copy-state failed; wiping destination")
+          ) >> IO.blocking(bleep.internal.FileUtils.deleteDirectory(toPaths.projectsDir))
+        }
+        // Completion logging (success case): the one thing missing when `copy-state-hangs-behind-running-test`
+        // was investigated and its own theory (a test holding a ProjectLock) got refuted by reading the code —
+        // there was no log line anywhere to say whether, or when, a prior copy-state call had actually finished.
+        // This doesn't resolve that report's root cause (unknown), but the next time something like it happens,
+        // the daemon log says definitively whether this handler ever got past its own locks.
+        .flatTap { case (copied, bytes) =>
+          IO(
+            logger
+              .withContext("from", fromPaths.buildDir)
+              .withContext("to", toPaths.buildDir)
+              .withContext("projects", copied.size)
+              .withContext("bytes", bytes)
+              .withContext("durationMs", System.currentTimeMillis() - startMs)
+              .info("copy-state completed")
+          )
+        }
         .map { case (copied, bytes) =>
           CopyStateResponse(projects = copied.reverse, durationMs = System.currentTimeMillis() - startMs, bytesCopied = bytes)
         }
