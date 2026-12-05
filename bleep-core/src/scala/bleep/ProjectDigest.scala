@@ -83,7 +83,7 @@ object DigestError {
   * dependency, buying nothing in return. The one case it would catch — two repositories serving different bytes under one coordinate — is a supply-chain
   * incident, not a cache-correctness problem, and a cache key is the wrong place to defend against it.
   */
-final class Digests private (build: model.Build, buildPaths: BuildPaths, baseReplacements: model.Replacements) {
+final class Digests private (build: model.Build, buildPaths: BuildPaths, baseReplacements: model.Replacements, onBeforeRead: Path => Unit) {
 
   // The toolchain JDK is a build-level input shared by every project. Determined once, up front, so a build without one fails before any hashing happens —
   // and before this instance is usable at all, matching the old eager-per-call behavior of `ProjectDigest.computeAll`.
@@ -141,13 +141,20 @@ final class Digests private (build: model.Build, buildPaths: BuildPaths, baseRep
 
     for {
       // 3. Source file content hashes, excluding sourcegen output (folded via its own generator digest in step 5 instead — see below)
-      _ <- Digests.hashDirectories(md, buildPaths.buildDir, projectPaths.sourcesDirs.all(Usage.Input) -- projectPaths.sourcesDirs.generated.values, dirtyPaths)
+      _ <- Digests.hashDirectories(
+        md,
+        buildPaths.buildDir,
+        projectPaths.sourcesDirs.all(Usage.Input) -- projectPaths.sourcesDirs.generated.values,
+        dirtyPaths,
+        onBeforeRead
+      )
       // 4. Resource file content hashes (affects digest, but resources are not cached), same exclusion as step 3
       _ <- Digests.hashDirectories(
         md,
         buildPaths.buildDir,
         projectPaths.resourcesDirs.all(Usage.Input) -- projectPaths.resourcesDirs.generated.values,
-        dirtyPaths
+        dirtyPaths,
+        onBeforeRead
       )
       // 5. Per sourcegen declaration, a generator digest folded in place of hashing `generated-sources`/`generated-resources` directly — see [[generator]].
       // Requires the generator to have actually run only when its output is actually missing from disk at compile time, never merely to compute this digest.
@@ -195,7 +202,7 @@ final class Digests private (build: model.Build, buildPaths: BuildPaths, baseRep
       _ <- script.inputs.values.toList.sorted.foldLeft[Either[DigestError, Unit]](Right(())) { (acc, p) =>
         acc.flatMap(_ => project(p).map(d => md.update(d.hex.getBytes("UTF-8"))))
       }
-      _ <- Digests.hashDirectories(md, buildPaths.buildDir, ProjectInputs.declaredSourcegenInputs(script, consumerPaths).toSet, dirtyPaths)
+      _ <- Digests.hashDirectories(md, buildPaths.buildDir, ProjectInputs.declaredSourcegenInputs(script, consumerPaths).toSet, dirtyPaths, onBeforeRead)
     } yield GeneratorDigest(Checksums.byteArrayToHexString(md.digest()))
   }
 }
@@ -206,7 +213,13 @@ object Digests {
     * request.
     */
   def of(build: model.Build, paths: BuildPaths, baseReplacements: model.Replacements): Digests =
-    new Digests(build, paths, baseReplacements)
+    new Digests(build, paths, baseReplacements, onBeforeRead = _ => ())
+
+  /** Like [[of]], but with a hook invoked right before each file's content is actually read in [[hashFilesystem]] — exists only so `DigestVanishedFileTest` can
+    * pin the vanished-file race deterministically (delete the file from the hook) instead of guessing at wall-clock timing. Never called in production.
+    */
+  private[bleep] def testOnlyWithReadHook(build: model.Build, paths: BuildPaths, baseReplacements: model.Replacements, onBeforeRead: Path => Unit): Digests =
+    new Digests(build, paths, baseReplacements, onBeforeRead)
 
   /** Like [[of]], but as of a historical commit rather than the working tree — used by `bleep remote-cache pull --unsafe-seed-ref` to find a cache entry pushed
     * at an ancestor commit that can seed Zinc's incremental compiler after an exact-digest miss.
@@ -229,7 +242,8 @@ object Digests {
       md: MessageDigest,
       buildDir: Path,
       dirs: collection.Set[Path],
-      dirtyPaths: Option[Set[Path]]
+      dirtyPaths: Option[Set[Path]],
+      onBeforeRead: Path => Unit
   ): Either[DigestError, Unit] =
     dirs.toList.sorted.foldLeft[Either[DigestError, Unit]](Right(())) { (acc, dir) =>
       acc.flatMap { _ =>
@@ -256,11 +270,11 @@ object Digests {
               Right(())
             } else {
               // Directory exists but git doesn't know about it (generated sources)
-              hashFilesystem(buildDir, md, dir)
+              hashFilesystem(buildDir, md, dir, onBeforeRead)
             }
           } else {
             // Dirty directory — must read from filesystem to capture uncommitted changes
-            hashFilesystem(buildDir, md, dir)
+            hashFilesystem(buildDir, md, dir, onBeforeRead)
           }
         }
       }
@@ -452,7 +466,7 @@ object Digests {
     * to `Left(DigestError.FileVanished(path))` (D4). Every other exception this can throw (permission errors, I/O errors, …) keeps propagating as a real throw
     * — broadening this catch would silently fold unrelated failures into the one error channel that exists for a specific, anticipated race.
     */
-  private def hashFilesystem(buildDir: Path, md: MessageDigest, dir: Path): Either[DigestError, Unit] = {
+  private def hashFilesystem(buildDir: Path, md: MessageDigest, dir: Path, onBeforeRead: Path => Unit): Either[DigestError, Unit] = {
     val dirRelToRepo = buildDir.relativize(dir).toString.replace('\\', '/')
     val dirPrefix = if (dirRelToRepo.isEmpty) "" else dirRelToRepo + "/"
 
@@ -479,6 +493,7 @@ object Digests {
       .foldLeft[Either[DigestError, Unit]](Right(())) { case (acc, (relPath, file)) =>
         acc.flatMap { _ =>
           try {
+            onBeforeRead(file)
             val content = Files.readAllBytes(file)
             val blobHash = gitBlobHash(content)
             md.update(relPath.getBytes("UTF-8"))
