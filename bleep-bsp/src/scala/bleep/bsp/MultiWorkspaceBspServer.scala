@@ -718,7 +718,9 @@ class MultiWorkspaceBspServer(
       (fromPaths, toPaths, projects)
     }
 
-    val lockTimeout = scala.concurrent.duration.FiniteDuration(60, "seconds")
+    // No local timeout here any more — this used to shadow the class-level `lockTimeout` with its own,
+    // shorter `FiniteDuration(60, "seconds")`. Using the same 5-minute `lockTimeout` as every other lock
+    // wait in this class is one less quietly-different timeout to reason about.
 
     def withFromLock[A](fromPaths: BuildPaths, crossName: CrossProjectName)(action: IO[A]): IO[A] =
       ProjectLock
@@ -727,7 +729,8 @@ class MultiWorkspaceBspServer(
           outputDir = fromPaths.variantBuildDir(crossName).resolve("classes"),
           mode = ProjectLock.LockMode.Shared,
           timeout = lockTimeout,
-          onContention = () => logger.info(s"copy-state waiting to read in-flight compile of ${crossName.value}")
+          onContention = () => logger.info(s"copy-state waiting to read in-flight compile of ${crossName.value}"),
+          operation = "copy-state read"
         )
         .use(_ => action)
 
@@ -740,7 +743,8 @@ class MultiWorkspaceBspServer(
           outputDir = toPaths.variantBuildDir(crossName).resolve("classes"),
           mode = ProjectLock.LockMode.Exclusive,
           timeout = lockTimeout,
-          onContention = () => logger.info(s"copy-state waiting for exclusive access to new worktree copy of ${crossName.value}")
+          onContention = () => logger.info(s"copy-state waiting for exclusive access to new worktree copy of ${crossName.value}"),
+          operation = "copy-state clone"
         )
         .void
 
@@ -3518,7 +3522,7 @@ class MultiWorkspaceBspServer(
         } else { () => () }
 
         val one = ProjectLock
-          .acquire(proj, dir, mode, lockTimeout, onContention)
+          .acquire(proj, dir, mode, lockTimeout, onContention, operation = "compile")
           .evalTap { hadContention =>
             IO {
               if (hadContention && proj == project) {
@@ -3578,7 +3582,7 @@ class MultiWorkspaceBspServer(
           }
       // Same global order as a compile's locks, so the two cannot deadlock.
       val locks = specs.sortBy(_._1.value).foldLeft(cats.effect.Resource.pure[IO, Unit](())) { case (acc, (proj, dir, mode)) =>
-        acc.flatMap(_ => ProjectLock.acquire(proj, dir, mode, lockTimeout, () => ()).void)
+        acc.flatMap(_ => ProjectLock.acquire(proj, dir, mode, lockTimeout, () => (), operation = "post-compile").void)
       }
       locks.use { _ =>
         PostCompileRunner.run(started, project, killSignal, line => bspInfo(line)).flatMap {
@@ -4877,7 +4881,26 @@ class MultiWorkspaceBspServer(
           val (cat, name) = taskCatName(task)
           val protocolEvent: Option[BleepBspProtocol.Event] = task match {
             case _: TaskDag.CompileTask | _: TaskDag.PostCompileTask =>
-              logger.withContext("task", task.id.value).withContext("durationMs", durationMs).info("Compile finished")
+              // Every outcome used to log "Compile finished" here, unconditionally — including a lock
+              // timeout, which reaches this point as a TaskResult.Error (see TaskDag.errorResult) and
+              // used to be reported as if the compile had simply succeeded. Name what actually happened,
+              // and (via the error/reason text, which for a lock timeout is ProjectLock.LockTimeoutException's
+              // own message) who's actually holding the lock.
+              val taskLog = logger.withContext("task", task.id.value).withContext("durationMs", durationMs)
+              result match {
+                case TaskDag.TaskResult.Success =>
+                  taskLog.info("Compile finished")
+                case TaskDag.TaskResult.Failure(error, _) =>
+                  taskLog.withContext("error", error).info("Compile failed")
+                case TaskDag.TaskResult.Error(error, _) =>
+                  taskLog.withContext("error", error).warn("Compile errored")
+                case TaskDag.TaskResult.Skipped(failedDependency) =>
+                  taskLog.withContext("failedDependency", failedDependency.id.value).info("Compile skipped")
+                case TaskDag.TaskResult.Killed(reason) =>
+                  taskLog.withContext("reason", reason.toString).info("Compile killed")
+                case _: TaskDag.TaskResult.TimedOut =>
+                  taskLog.warn("Compile timed out")
+              }
               projectBuiltEvent(task, result, durationMs, timestamp, compilerDurations, compileDiagnostics)
             case lt: TaskDag.LinkTask =>
               // Success and Failure are conveyed by the LinkFinished event the task body emits; the
@@ -5339,7 +5362,8 @@ class MultiWorkspaceBspServer(
             outputDir = classesDir,
             mode = ProjectLock.LockMode.Exclusive,
             timeout = lockTimeout,
-            onContention = () => logger.info(s"Waiting for lock to clean ${crossName.value}")
+            onContention = () => logger.info(s"Waiting for lock to clean ${crossName.value}"),
+            operation = "clean-cache"
           )
           .use { _ =>
             IO.blocking {

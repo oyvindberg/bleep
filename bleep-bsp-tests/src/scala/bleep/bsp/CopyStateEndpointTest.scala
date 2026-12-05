@@ -1,5 +1,6 @@
 package bleep.bsp
 
+import bleep.ProjectLock
 import bleep.bsp.protocol.{BleepServerAdmin, CopyStateResponse}
 import bleep.model
 import cats.effect.unsafe.implicits.global
@@ -249,7 +250,8 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
           outputDir = fromPaths.variantBuildDir(crossName).resolve("classes"),
           mode = ProjectLock.LockMode.Exclusive,
           timeout = scala.concurrent.duration.FiniteDuration(5, "seconds"),
-          onContention = () => ()
+          onContention = () => (),
+          operation = "test: pose as a compile"
         )
         .allocated
         .unsafeRunSync()
@@ -331,7 +333,8 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
           outputDir = fromPaths.variantBuildDir(projB).resolve("classes"),
           mode = ProjectLock.LockMode.Exclusive,
           timeout = scala.concurrent.duration.FiniteDuration(5, "seconds"),
-          onContention = () => ()
+          onContention = () => (),
+          operation = "test: pose as a compile"
         )
         .allocated
         .unsafeRunSync()
