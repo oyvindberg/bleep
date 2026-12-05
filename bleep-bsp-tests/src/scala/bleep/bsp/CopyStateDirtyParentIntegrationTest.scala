@@ -464,6 +464,63 @@ class CopyStateDirtyParentIntegrationTest extends AnyFunSuite with Matchers with
     }
   }
 
+  /** D8 deleted copy-state's own manifest regeneration, which was the one place in this handler that ever read a `from` analysis file's own content before
+    * trusting it. `cloneProject` itself (see its doc comment) does not, and deliberately doesn't, validate a `from` analysis file before cloning it — a MISSING
+    * one is the ordinary state of an uncompiled or Kotlin project, and the file isn't even a standard zip, so there's no cheap way to detect corruption without
+    * re-deserializing it the way `ZincBridge` already does on load.
+    *
+    * This test proves that's actually safe, not just "probably fine": `core`'s inherited analysis is deleted outright, `app`'s is overwritten with garbage
+    * bytes, copy-state still clones both projects without complaint (nothing here is copy-state's problem to catch), and B's first real compile must still (1)
+    * succeed — not crash on the corrupt bytes — and (2) actually rewrite BOTH classfiles from scratch, proving `ZincBridge`'s own "no analysis" and "corrupt
+    * analysis" recovery paths kicked in — a silently-propagated bad clone would instead either fail the compile outright or, worse, trust the inherited
+    * classfile as if it were still valid.
+    */
+  test("missing or corrupt analysis in `from`: copy-state clones it as-is, and B's first real compile self-heals loudly rather than trusting it") {
+    failAfter(Span(300, Seconds)) {
+      val wsA = createWorkspace("copy-state-badanalysis-a-")
+      val wsB = createWorkspace("copy-state-badanalysis-b-")
+      try {
+        BspTestHarness.withProjects(wsA, configs(wsA)) { client =>
+          client.initialize()
+          compileAll(client) shouldBe 1
+        }
+
+        val coreName = model.CrossProjectName.fromString("core").get
+        val appName = model.CrossProjectName.fromString("app").get
+        val fromPaths = bleep.BuildPaths(wsA, bleep.BuildLoader.find(wsA), model.BuildVariant.Normal)
+        Files.delete(fromPaths.zincAnalysisFile(coreName))
+        Files.write(fromPaths.zincAnalysisFile(appName), "not an analysis, just garbage bytes".getBytes(StandardCharsets.UTF_8))
+
+        BspTestHarness.withProjects(wsB, configs(wsB)) { client =>
+          withClue("copy-state itself must not refuse or choke on a missing/corrupt `from` analysis file — that's not its problem to catch: ") {
+            copyState(client, wsA, wsB).projects shouldBe List("app", "core")
+          }
+
+          // Captured AFTER the copy, BEFORE any compile: a real rebuild must move both past this.
+          val coreMtimeAfterCopy = Files.getLastModifiedTime(coreClass(wsB))
+          val appMtimeAfterCopy = Files.getLastModifiedTime(appClass(wsB))
+
+          client.initialize()
+          withClue("B's compile must succeed despite the inherited corruption/absence — a crash here would mean the bad state propagated, just loudly: ") {
+            compileAll(client) shouldBe 1
+          }
+
+          withClue(
+            "LOAD-BEARING: both classfiles must actually have been rewritten — ZincBridge's own \"no analysis\" (core) and \"corrupt analysis\" (app) " +
+              "recovery paths must have kicked in and forced a clean rebuild of each, rather than a noop silently trusting an inherited classfile with no " +
+              "(or garbage) analysis behind it: "
+          ) {
+            Files.getLastModifiedTime(coreClass(wsB)) should not be coreMtimeAfterCopy
+            Files.getLastModifiedTime(appClass(wsB)) should not be appMtimeAfterCopy
+          }
+        }
+      } finally {
+        deleteRecursively(wsA)
+        deleteRecursively(wsB)
+      }
+    }
+  }
+
   /** Regression test for a real bug: `checkNoopFromDirs`'s source-root check was one-directional — it only verified every CURRENTLY configured root was
     * recorded in the manifest, never the reverse. Copy-state's own premise (seeding a worktree on a different branch than `from`) is exactly the condition that
     * trips this: `core`'s build in A configures two source roots, `core/src` and `core/src-legacy`; B's build only configures `core/src`, even though

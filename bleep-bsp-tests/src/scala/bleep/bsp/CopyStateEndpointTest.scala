@@ -62,7 +62,15 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
   }
 
   private class Fixture {
-    private val logger = Loggers.stderr(LogPatterns.logFile)
+    // Zipped with a storing logger so this suite can assert on completion/failure logging (what a real
+    // deploy would read off stderr, we instead read back in memory) without losing the normal stderr
+    // output every other test here already relies on for debugging a failure.
+    private val storingLogger = Loggers.storing()
+    private val logger: ryddig.Logger = Loggers.stderr(LogPatterns.logFile).zipWith(storingLogger)
+
+    /** Plain-text (ANSI stripped) rendering of every message logged during this fixture's lifetime, in order. */
+    def loggedMessages: List[String] = storingLogger.underlying.toList.map(_.message.plainText)
+
     private val toServer = new InMemoryPipe
     private val toClient = new InMemoryPipe
     private val clientToServer = toServer.out
@@ -378,4 +386,19 @@ class CopyStateEndpointTest extends AnyFunSuite with Matchers {
     }
   }
 
+  test("logs completion, with project/byte counts, for a normal run") {
+    withServer { f =>
+      val from = workspace("proj-a", "proj-b")
+      val to = freshWorkspace()
+
+      result(f.copyState(from, to)).projects shouldBe List("proj-a", "proj-b")
+
+      withClue(
+        "the unsettled copy-state-hangs-behind-running-test report had nothing server-side to read after the fact either way; a successful run must now " +
+          s"leave a completion line behind so a future hang (or its absence) is diagnosable. Logged: ${f.loggedMessages.mkString(" | ")}"
+      ) {
+        f.loggedMessages.exists(_.contains("copy-state completed")) shouldBe true
+      }
+    }
+  }
 }
