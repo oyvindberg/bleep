@@ -27,7 +27,9 @@ class LocalDirCacheIT extends IntegrationTestHarness {
         }
         .getOrElse(Nil)
 
-  integrationTest("local dir cache: push writes archive, pull restores classes + regenerates manifest, no credentials involved") { ws =>
+  integrationTest(
+    "local dir cache: push writes archive, pull restores classes; the next compile is real and writes its own manifest (D8), no credentials involved"
+  ) { ws =>
     val cacheDir = Files.createTempDirectory("bleep-local-cache-")
     try {
       ws.yaml(
@@ -49,7 +51,7 @@ class LocalDirCacheIT extends IntegrationTestHarness {
           |""".stripMargin
       )
 
-      val (started, _, _) = ws.start()
+      val (started, commands, _) = ws.start()
       val greeter = model.CrossProjectName(model.ProjectName("greeter"), None)
       ws.compileAll()
 
@@ -97,9 +99,15 @@ class LocalDirCacheIT extends IntegrationTestHarness {
 
       assert(Files.exists(classFile), s"pull should have restored $classFile")
       assert(Files.exists(analysisFile), s"pull should have restored $analysisFile")
+      // D8: pull no longer regenerates the noop manifest — that mechanism is deleted outright, so the first compile after a pull always runs a real Zinc
+      // check instead of a specialized fast-path shortcut.
+      if (NoopManifestStore.ctimeAvailable)
+        assert(!Files.exists(noopManifest), s"pull must NOT regenerate $noopManifest — that shortcut is deleted (D8)")
+
+      commands.compile(List(greeter)).discard()
       if (NoopManifestStore.ctimeAvailable) {
-        assert(Files.exists(noopManifest), s"pull should have regenerated $noopManifest")
-        val loaded = NoopManifestStore.load(analysisFile).getOrElse(fail("regenerated manifest must load"))
+        assert(Files.exists(noopManifest), s"the real compile that follows a pull should have written $noopManifest itself")
+        val loaded = NoopManifestStore.load(analysisFile).getOrElse(fail("the freshly written manifest must load"))
         assert(loaded.cachedResult.outputDir == projectPaths.classes, s"manifest outputDir wrong: ${loaded.cachedResult.outputDir}")
       }
       succeed
@@ -179,7 +187,7 @@ class LocalDirCacheIT extends IntegrationTestHarness {
     git(root, "rev-parse", "HEAD")
   }
 
-  integrationTest("local dir cache: --unsafe-seed-ref seeds an exact-digest miss, and push refuses the result without --allow-unsafe-seeded") { ws =>
+  integrationTest("local dir cache: --unsafe-seed-ref seeds an exact-digest miss; push refuses until a real compile verifies it") { ws =>
     val cacheDir = Files.createTempDirectory("bleep-local-cache-seed-")
     try {
       ws.yaml(
@@ -232,23 +240,40 @@ class LocalDirCacheIT extends IntegrationTestHarness {
 
       assert(Files.isDirectory(libPaths.classes) && Files.list(libPaths.classes).findAny().isPresent, "lib should have been seeded")
       assert(Files.isDirectory(appPaths.classes) && Files.list(appPaths.classes).findAny().isPresent, "app should have been seeded")
-      assert(Files.exists(libPaths.targetDir.resolve(".zinc/unsafe-seed")), "lib should carry the unsafe-seed marker")
-      assert(Files.exists(appPaths.targetDir.resolve(".zinc/unsafe-seed")), "app should carry the unsafe-seed marker")
 
-      // Zinc must be able to reconcile the seed against the real, current sources.
+      // D3: the old, separate `.zinc/unsafe-seed` marker is superseded by `.zinc/compiled-from` — `ProjectCompileState.CompiledFrom.UnsafeSeed` is the
+      // same information, folded into the one record `Push` actually reads.
+      def unsafeSeedCommit(paths: ProjectPaths): Option[String] =
+        bleep.analysis.ProjectCompileState.readCompiledFrom(paths.targetDir) match {
+          case bleep.analysis.ProjectCompileState.CompiledFrom.UnsafeSeed(commit, _) => Some(commit)
+          case _                                                                     => None
+        }
+      assert(unsafeSeedCommit(libPaths).contains(commit1), "lib should be recorded as compiled from the unsafe seed")
+      assert(unsafeSeedCommit(appPaths).contains(commit1), "app should be recorded as compiled from the unsafe seed")
+
+      // Freshly seeded, never verified against the real current sources: push refuses both without --allow-unsafe-seeded.
+      val refusedBeforeCompile = RemoteCache.Push(projects = Array.empty, force = false, allowUnsafeSeeded = false).run(started)
+      assert(refusedBeforeCompile.isLeft, "push must refuse projects whose compiled state came from an unsafe seed, never yet verified")
+      refusedBeforeCompile.left.foreach(e => assert(e.getMessage.contains("unsafe seed"), s"refusal should name the reason: ${e.getMessage}"))
+
+      // A real compile against the current sources verifies both: lib recompiles for real (its own source changed since the seed), app is a genuine Zinc
+      // no-op (its own source and lib's public API are both unchanged) — but either way the compile handler re-derives each project's CURRENT digest and
+      // records it as `Verified`, clearing the unsafe-seed status without needing `bleep clean` at all.
       ws.compileAll()
-      assert(Files.exists(libPaths.targetDir.resolve(".zinc/unsafe-seed")), "the marker must survive a normal compile on top of the seed")
+      bleep.analysis.ProjectCompileState.read(started, lib) match {
+        case bleep.analysis.ProjectCompileState.Compiled(_, _, bleep.analysis.ProjectCompileState.CompiledFrom.Verified(_)) => succeed
+        case other => fail(s"expected lib to read Verified(_) after a real compile, got $other")
+      }
+      bleep.analysis.ProjectCompileState.read(started, app) match {
+        case bleep.analysis.ProjectCompileState.Compiled(_, _, bleep.analysis.ProjectCompileState.CompiledFrom.Verified(_)) => succeed
+        case other => fail(s"expected app to read Verified(_) after a real compile, got $other")
+      }
 
-      // Push without --allow-unsafe-seeded refuses both seeded projects.
-      val refused = RemoteCache.Push(projects = Array.empty, force = false, allowUnsafeSeeded = false).run(started)
-      assert(refused.isLeft, "push must refuse projects whose compiled state came from an unsafe seed")
-      refused.left.foreach(e => assert(e.getMessage.contains("unsafe seed"), s"refusal should name the reason: ${e.getMessage}"))
-
-      // Push with --allow-unsafe-seeded succeeds.
+      // Push now succeeds without --allow-unsafe-seeded: the compile that followed the seed proved the result against real current inputs.
       RemoteCache
-        .Push(projects = Array.empty, force = false, allowUnsafeSeeded = true)
+        .Push(projects = Array.empty, force = false, allowUnsafeSeeded = false)
         .run(started)
-        .fold(e => fail(s"push with --allow-unsafe-seeded should have succeeded: ${e.getMessage}"), identity)
+        .fold(e => fail(s"push should have succeeded once verified by a real compile: ${e.getMessage}"), identity)
 
       succeed
     } finally FileUtils.deleteDirectory(cacheDir)

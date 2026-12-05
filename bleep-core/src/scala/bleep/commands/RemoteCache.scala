@@ -1,12 +1,15 @@
 package bleep
 package commands
 
-import bleep.analysis.{NoopManifestStore, OutputDeterminants, ProjectCompileSuccess, ProjectLanguage}
+import bleep.analysis.ProjectCompileState
+import bleep.analysis.ProjectCompileState.CompiledFrom
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 
 import java.nio.file.{Files, Path}
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{Executors, Future as JFuture}
-import scala.jdk.StreamConverters.*
+import scala.concurrent.duration.*
 
 /** Build cache: pull pre-compiled classes from a cache backend, push after building. Backends: S3-compatible services and local directories (see
   * [[CacheStore]]).
@@ -16,11 +19,18 @@ import scala.jdk.StreamConverters.*
   *
   * Resources affect the digest but are NOT included in the archive (they're already on disk and don't need compilation).
   *
-  * Zinc analysis IS included so incremental compilation works correctly after pulling. The noop manifest is per-machine state and is excluded from the archive
-  * — Pull regenerates it locally so the next compile is a true noop hit.
+  * Zinc analysis IS included so incremental compilation works correctly after pulling. The noop manifest is per-machine state and is excluded from the archive.
+  * Pull does NOT regenerate it (D8, the digest/sourcegen/remote-cache/copy-state plan): the first compile after a pull always runs a real Zinc/ECJ incremental
+  * check against the real current sources, instead of a specialized fast-path shortcut built from a second, divergent reimplementation of what the real compile
+  * already knows how to write (`NoopManifestStore.regenerateFromLocal`, called only from `ZincBridge`'s own post-compile write now).
+  *
+  * `Pull`/`Push` take `ProjectLock` around each project's own classes/analysis, exclusive while writing (`Pull`) and shared while reading (`Push`) — see D1 in
+  * the plan: before this, neither took any lock at all, so a pull could delete `classes/`/`.zinc/` out from under an in-flight compile, and a push could ship a
+  * torn pair (half-written classes alongside a stale or half-written analysis).
   *
   * `Pull(..., unsafeSeedRef = Some(ref))` additionally tries, on an exact-digest miss, a digest computed as of `git merge-base ref HEAD` — see
-  * [[PullOutcome.HitSeed]] and the `.zinc/unsafe-seed` marker it writes, which [[Push]] checks before publishing.
+  * [[PullOutcome.HitSeed]] and the `.zinc/compiled-from` record it writes as [[CompiledFrom.UnsafeSeed]] (superseding the old, separate `.zinc/unsafe-seed`
+  * marker — see `bleep.analysis.ProjectCompileState`'s doc comment), which [[Push]] checks before publishing.
   *
   * ==Sourcegen output has its own cache, pulled/pushed before anything above==
   *
@@ -46,6 +56,17 @@ object RemoteCache {
   /** What happened when [[Pull]] tried to populate one project. */
   sealed trait PullOutcome
   object PullOutcome {
+
+    /** `p` has no source files at all ([[bleep.analysis.ProjectCompileState.NoSources]]) — there is nothing a cache entry could ever populate, so this never
+      * even computes a digest or queries the cache backend. Distinguishing this from [[AlreadyCompiled]] is #730 bug 2's fix on the pull side: before, a
+      * source-less project's `classes/` directory is permanently empty, so the old "does `classes/` have any file in it" check always decided it was never
+      * compiled and queried the cache every single pull, forever, for a project that can never produce a cache hit.
+      */
+    case object NoSources extends PullOutcome
+
+    /** `p`'s locally compiled state is already verified against its current digest (`.zinc/compiled-from` reads [[CompiledFrom.Verified]] matching the current
+      * digest) — skip without even checking the cache backend.
+      */
     case object AlreadyCompiled extends PullOutcome
     final case class HitCurrent(bytes: Long) extends PullOutcome
 
@@ -60,26 +81,10 @@ object RemoteCache {
     case object MissSeedAlsoMissed extends PullOutcome // --unsafe-seed-ref given, digest differs from current and was computable, but the cache missed too
   }
 
-  /** `.zinc/unsafe-seed`: written by [[Pull]] whenever a project is populated via [[PullOutcome.HitSeed]], read by [[Push]] to refuse publishing it under the
-    * exact current digest unless `allowUnsafeSeeded` is set. The compiled state behind it was never verified against its own current inputs — only against
-    * Zinc's incremental invalidation running on top of a real content gap — so letting it reach the cache under the current digest would let every future
-    * puller trust it as a fully verified hit. Lives under `.zinc/`, which `bleep clean` removes wholesale along with the rest of the project's compiled state,
-    * so the marker never outlives what it describes. Deliberately absent from [[bleep.StateSharing.variantDirEntries]], so neither `push` nor `copy-state` ever
-    * propagates it.
+  /** Mirrors `MultiWorkspaceBspServer`'s own `lockTimeout` (D9: every lock wait in this codebase uses the same 5-minute value) — defined again here, not
+    * imported from there, because `bleep-bsp` depends on `bleep-core`, not the other way around.
     */
-  private def unsafeSeedMarkerPath(projectPaths: ProjectPaths): Path =
-    projectPaths.targetDir.resolve(".zinc").resolve("unsafe-seed")
-
-  private def writeUnsafeSeedMarker(projectPaths: ProjectPaths, seedCommit: String, digest: String): Unit = {
-    val marker = unsafeSeedMarkerPath(projectPaths)
-    Files.createDirectories(marker.getParent)
-    Files.writeString(marker, s"seedCommit: $seedCommit\nseedDigest: $digest\n"): Unit
-  }
-
-  private def readUnsafeSeedMarker(projectPaths: ProjectPaths): Option[String] = {
-    val marker = unsafeSeedMarkerPath(projectPaths)
-    if (Files.exists(marker)) Some(Files.readString(marker)) else None
-  }
+  private val LockTimeout: FiniteDuration = 5.minutes
 
   case class Pull(projects: Array[model.CrossProjectName], unsafeSeedRef: Option[String]) extends BleepBuildCommand {
     override def run(started: Started): Either[BleepException, Unit] = {
@@ -123,60 +128,93 @@ object RemoteCache {
                   started.buildPaths
                     .project(crossName, started.build.explodedProjects(crossName), started.build.crossPlatforms(crossName.name), started.replacements)
 
-                // `Files.list` holds an open directory stream until it is closed; one leaked descriptor per project adds up on a large build.
-                def alreadyCompiled: Boolean =
-                  Files.isDirectory(projectPaths.classes) &&
-                    scala.util.Using.resource(Files.list(projectPaths.classes))(_.findAny().isPresent)
-
                 def recordAndLog(outcome: PullOutcome, message: String, level: String): Unit = {
                   outcomes.add(crossName -> outcome): Unit
                   if (level == "info") started.logger.info(message) else started.logger.debug(message)
                 }
 
-                // A vanished file mid-digest-walk fails the whole pull rather than silently skipping this project: its cache key would otherwise be
-                // unknowable, and guessing wrong here risks serving classes under the wrong digest.
-                val currentDigest = digests.project(crossName) match {
-                  case Right(d)                             => d.hex
-                  case Left(DigestError.FileVanished(path)) =>
-                    throw new BleepException.Text(s"${crossName.value}: file vanished while computing its digest for remote-cache pull: $path")
-                }
+                // #730 bug 2: a source-less project's `classes/` is permanently empty, so the old "does `classes/` have any file in it" check queried the
+                // cache on literally every pull, forever, for a project that can never produce a hit. Checked first, before computing any digest or taking
+                // any lock, so it costs nothing beyond a local stat.
+                ProjectCompileState.read(started, crossName) match {
+                  case ProjectCompileState.NoSources =>
+                    recordAndLog(PullOutcome.NoSources, s"${crossName.value}: no sources, nothing to pull", "debug")
 
-                val currentKey = cacheKey(prefix, crossName, currentDigest)
-
-                if (alreadyCompiled) {
-                  recordAndLog(PullOutcome.AlreadyCompiled, s"${crossName.value}: already compiled, skipping", "debug")
-                } else if (client.headObject(currentKey)) {
-                  val archive = client.getObject(currentKey)
-                  TarGz.unpack(archive, projectPaths.targetDir)
-                  regenerateManifest(started, crossName, projectPaths)
-                  recordAndLog(PullOutcome.HitCurrent(archive.length), s"${crossName.value}: pulled from cache (${archive.length / 1024}KB)", "info")
-                } else {
-                  (seedCommit, seedDigestsAt.flatMap(_.project(crossName))) match {
-                    case (None, _) =>
-                      recordAndLog(PullOutcome.MissNoSeedRequested, s"${crossName.value}: not in cache", "debug")
-                    case (Some(_), None) =>
-                      recordAndLog(
-                        PullOutcome.MissSeedDigestUnavailable,
-                        s"${crossName.value}: not in cache (no comparable digest at ${unsafeSeedRef.getOrElse("")})",
-                        "debug"
+                  case localState =>
+                    // D1: exclusive for the whole decide-then-maybe-write sequence below, so a pull can never delete/overwrite `classes/`/`.zinc/` out from
+                    // under a compile that's reading or writing them concurrently (finding 8).
+                    ProjectLock
+                      .acquire(
+                        project = crossName,
+                        outputDir = projectPaths.classes,
+                        mode = ProjectLock.LockMode.Exclusive,
+                        timeout = LockTimeout,
+                        onContention = () => started.logger.info(s"${crossName.value}: remote-cache pull waiting for lock"),
+                        operation = "remote-cache pull"
                       )
-                    case (Some(_), Some(seedDigest)) if seedDigest.hex == currentDigest =>
-                      recordAndLog(PullOutcome.MissSameDigestAsSeed, s"${crossName.value}: not in cache", "debug")
-                    case (Some(commit), Some(seedDigest)) =>
-                      val seedKey = cacheKey(prefix, crossName, seedDigest.hex)
-                      if (client.headObject(seedKey)) {
-                        val archive = client.getObject(seedKey)
-                        TarGz.unpack(archive, projectPaths.targetDir)
-                        writeUnsafeSeedMarker(projectPaths, commit, seedDigest.hex)
-                        recordAndLog(
-                          PullOutcome.HitSeed(archive.length, commit, seedDigest.hex),
-                          s"${crossName.value}: missed current digest, pulled unsafe seed from $commit (${archive.length / 1024}KB) — incremental compile will run",
-                          "info"
-                        )
-                      } else {
-                        recordAndLog(PullOutcome.MissSeedAlsoMissed, s"${crossName.value}: not in cache (also missed seed from $commit)", "debug")
+                      .use { _ =>
+                        IO {
+                          // A vanished file mid-digest-walk fails the whole pull rather than silently skipping this project: its cache key would otherwise
+                          // be unknowable, and guessing wrong here risks serving classes under the wrong digest.
+                          val currentDigest = digests.project(crossName) match {
+                            case Right(d)                             => d.hex
+                            case Left(DigestError.FileVanished(path)) =>
+                              throw new BleepException.Text(s"${crossName.value}: file vanished while computing its digest for remote-cache pull: $path")
+                          }
+
+                          // D3: trust local state only when it was actually verified against THIS digest. A project compiled from a different digest
+                          // (edited since, or never verified at all — `Unrecorded`/`UnsafeSeed`) is not trustworthy proof of anything; fall through to the
+                          // real cache check below instead, and if that hits, [[TarGz.unpack]]'s merge semantics overwrite the stale local files in place.
+                          val locallyVerified = localState match {
+                            case ProjectCompileState.Compiled(_, _, CompiledFrom.Verified(d)) => d.hex == currentDigest
+                            case _                                                            => false
+                          }
+
+                          if (locallyVerified) {
+                            recordAndLog(PullOutcome.AlreadyCompiled, s"${crossName.value}: already compiled, skipping", "debug")
+                          } else {
+                            val currentKey = cacheKey(prefix, crossName, currentDigest)
+                            if (client.headObject(currentKey)) {
+                              val archive = client.getObject(currentKey)
+                              TarGz.unpack(archive, projectPaths.targetDir)
+                              ProjectCompileState.write(projectPaths.targetDir, CompiledFrom.Verified(ProjectDigest(currentDigest)))
+                              recordAndLog(
+                                PullOutcome.HitCurrent(archive.length),
+                                s"${crossName.value}: pulled from cache (${archive.length / 1024}KB)",
+                                "info"
+                              )
+                            } else {
+                              (seedCommit, seedDigestsAt.flatMap(_.project(crossName))) match {
+                                case (None, _) =>
+                                  recordAndLog(PullOutcome.MissNoSeedRequested, s"${crossName.value}: not in cache", "debug")
+                                case (Some(_), None) =>
+                                  recordAndLog(
+                                    PullOutcome.MissSeedDigestUnavailable,
+                                    s"${crossName.value}: not in cache (no comparable digest at ${unsafeSeedRef.getOrElse("")})",
+                                    "debug"
+                                  )
+                                case (Some(_), Some(seedDigest)) if seedDigest.hex == currentDigest =>
+                                  recordAndLog(PullOutcome.MissSameDigestAsSeed, s"${crossName.value}: not in cache", "debug")
+                                case (Some(commit), Some(seedDigest)) =>
+                                  val seedKey = cacheKey(prefix, crossName, seedDigest.hex)
+                                  if (client.headObject(seedKey)) {
+                                    val archive = client.getObject(seedKey)
+                                    TarGz.unpack(archive, projectPaths.targetDir)
+                                    ProjectCompileState.write(projectPaths.targetDir, CompiledFrom.UnsafeSeed(commit, seedDigest))
+                                    recordAndLog(
+                                      PullOutcome.HitSeed(archive.length, commit, seedDigest.hex),
+                                      s"${crossName.value}: missed current digest, pulled unsafe seed from $commit (${archive.length / 1024}KB) — incremental compile will run",
+                                      "info"
+                                    )
+                                  } else {
+                                    recordAndLog(PullOutcome.MissSeedAlsoMissed, s"${crossName.value}: not in cache (also missed seed from $commit)", "debug")
+                                  }
+                              }
+                            }
+                          }
+                        }
                       }
-                  }
+                      .unsafeRunSync()
                 }
               }): Runnable))
             }
@@ -189,13 +227,14 @@ object RemoteCache {
           val hitCurrent = results.count(_.isInstanceOf[PullOutcome.HitCurrent])
           val hitSeed = results.count(_.isInstanceOf[PullOutcome.HitSeed])
           val alreadyCompiled = results.count(_ == PullOutcome.AlreadyCompiled)
-          val missed = results.size - hitCurrent - hitSeed - alreadyCompiled
+          val noSources = results.count(_ == PullOutcome.NoSources)
+          val missed = results.size - hitCurrent - hitSeed - alreadyCompiled - noSources
 
           val summary = seedCommit match {
             case Some(commit) =>
-              s"Remote cache pull: $hitCurrent pulled, $hitSeed seeded from $commit, $alreadyCompiled already compiled, $missed not cached (${projectsToPull.size} total)"
+              s"Remote cache pull: $hitCurrent pulled, $hitSeed seeded from $commit, $alreadyCompiled already compiled, $noSources no sources, $missed not cached (${projectsToPull.size} total)"
             case None =>
-              s"Remote cache pull: $hitCurrent pulled, $alreadyCompiled already compiled, $missed not cached (${projectsToPull.size} total)"
+              s"Remote cache pull: $hitCurrent pulled, $alreadyCompiled already compiled, $noSources no sources, $missed not cached (${projectsToPull.size} total)"
           }
           started.logger.info(summary)
           started.logger.info(s"Remote cache pull (sourcegen output): $sourcegenHit pulled, $sourcegenAlready already generated, $sourcegenMissed not cached")
@@ -243,47 +282,85 @@ object RemoteCache {
               started.logger.warn(s"Project ${crossName.value} not in build, skipping")
             } else {
               futures.add(executor.submit((() => {
-                // A vanished file mid-digest-walk fails the whole push rather than silently skipping this project — same reasoning as [[Pull]].
-                val digest = digests.project(crossName) match {
-                  case Right(d)                             => d.hex
-                  case Left(DigestError.FileVanished(path)) =>
-                    throw new BleepException.Text(s"${crossName.value}: file vanished while computing its digest for remote-cache push: $path")
-                }
-                val key = cacheKey(prefix, crossName, digest)
                 val projectPaths =
                   started.buildPaths
                     .project(crossName, started.build.explodedProjects(crossName), started.build.crossPlatforms(crossName.name), started.replacements)
 
-                // Closed, for the same reason as in [[Pull]].
-                def notCompiledYet: Boolean =
-                  !Files.isDirectory(projectPaths.classes) ||
-                    !scala.util.Using.resource(Files.list(projectPaths.classes))(_.findAny().isPresent)
+                // D1: shared for the whole read-then-maybe-pack sequence below — a push packs `classes/` and `.zinc/analysis.zip` together into one
+                // archive, and taking no lock at all meant an in-flight compile writing those two out of step with each other could get caught mid-write,
+                // shipping a torn pair to the cache (finding 8). Shared, not exclusive: push only reads, and must not block a concurrent push/read of the
+                // same project, only block out a concurrent writer.
+                ProjectLock
+                  .acquire(
+                    project = crossName,
+                    outputDir = projectPaths.classes,
+                    mode = ProjectLock.LockMode.Shared,
+                    timeout = LockTimeout,
+                    onContention = () => started.logger.info(s"${crossName.value}: remote-cache push waiting for lock"),
+                    operation = "remote-cache push"
+                  )
+                  .use { _ =>
+                    IO {
+                      ProjectCompileState.read(started, crossName) match {
+                        case ProjectCompileState.NoSources =>
+                          notCompiled.incrementAndGet()
+                          started.logger.debug(s"${crossName.value}: no sources, nothing to push")
+                        case ProjectCompileState.NotCompiled =>
+                          notCompiled.incrementAndGet()
+                          started.logger.debug(s"${crossName.value}: not compiled, skipping")
+                        case ProjectCompileState.Compiled(_, _, from) =>
+                          // A vanished file mid-digest-walk fails the whole push rather than silently skipping this project — same reasoning as [[Pull]].
+                          val digest = digests.project(crossName) match {
+                            case Right(d)                             => d.hex
+                            case Left(DigestError.FileVanished(path)) =>
+                              throw new BleepException.Text(s"${crossName.value}: file vanished while computing its digest for remote-cache push: $path")
+                          }
+                          val key = cacheKey(prefix, crossName, digest)
 
-                if (notCompiledYet) {
-                  notCompiled.incrementAndGet()
-                  started.logger.debug(s"${crossName.value}: not compiled, skipping")
-                } else if (!force && client.headObject(key)) {
-                  skipped.incrementAndGet()
-                  started.logger.debug(s"${crossName.value}: already in cache")
-                } else {
-                  val absolutePaths = checkPortability(projectPaths.targetDir)
-                  val unsafeSeed = if (allowUnsafeSeeded) None else readUnsafeSeedMarker(projectPaths)
-                  (absolutePaths, unsafeSeed) match {
-                    case (head :: _, _) =>
-                      errors.add(
-                        s"${crossName.value}: analysis contains ${absolutePaths.size} absolute path(s), e.g. '$head'. Kill BSP servers and recompile."
-                      ): Unit
-                    case (Nil, Some(marker)) =>
-                      errors.add(
-                        s"${crossName.value}: compiled from an unsafe seed, never verified against its own current inputs (${marker.linesIterator.mkString(", ")}). Pass --allow-unsafe-seeded to push anyway."
-                      ): Unit
-                    case (Nil, None) =>
-                      val archive = TarGz.pack(projectPaths.targetDir, packFilter(projectPaths.targetDir))
-                      client.putObject(key, archive)
-                      pushed.incrementAndGet()
-                      started.logger.info(s"${crossName.value}: pushed to cache (${archive.length / 1024}KB)")
+                          if (!force && client.headObject(key)) {
+                            skipped.incrementAndGet()
+                            started.logger.debug(s"${crossName.value}: already in cache")
+                          } else {
+                            val absolutePaths = checkPortability(projectPaths.targetDir)
+
+                            // D3: proof that `classes/`/`.zinc/` actually match the digest they're about to be published under — closes finding 7. A
+                            // digest-mismatched `Verified` (compiled, then edited, never recompiled), an `Unrecorded` record (compiled before this record
+                            // existed, or after `bleep clean`) and an `UnsafeSeed` (never verified against its own current inputs at all, only against
+                            // Zinc's incremental invalidation on top of a real content gap) are all refused the same way: `--allow-unsafe-seeded` is the one
+                            // override for all three, not just the seed case it was originally named for.
+                            val verificationProblem: Option[String] =
+                              if (allowUnsafeSeeded) None
+                              else
+                                from match {
+                                  case CompiledFrom.Verified(d) if d.hex == digest => None
+                                  case CompiledFrom.Verified(d)                    =>
+                                    Some(s"compiled from digest ${d.hex}, but its current inputs hash to $digest — compiled, then edited, never recompiled")
+                                  case CompiledFrom.Unrecorded =>
+                                    Some(
+                                      "no .zinc/compiled-from record (compiled before this record existed, or `bleep clean` ran since) — never verified against its current inputs"
+                                    )
+                                  case CompiledFrom.UnsafeSeed(commit, d) =>
+                                    Some(s"compiled from an unsafe seed (commit $commit, digest ${d.hex}), never verified against its own current inputs")
+                                }
+
+                            (absolutePaths, verificationProblem) match {
+                              case (head :: _, _) =>
+                                errors.add(
+                                  s"${crossName.value}: analysis contains ${absolutePaths.size} absolute path(s), e.g. '$head'. Kill BSP servers and recompile."
+                                ): Unit
+                              case (Nil, Some(problem)) =>
+                                errors.add(s"${crossName.value}: $problem. Pass --allow-unsafe-seeded to push anyway."): Unit
+                              case (Nil, None) =>
+                                val archive = TarGz.pack(projectPaths.targetDir, packFilter(projectPaths.targetDir))
+                                client.putObject(key, archive)
+                                pushed.incrementAndGet()
+                                started.logger.info(s"${crossName.value}: pushed to cache (${archive.length / 1024}KB)")
+                            }
+                          }
+                      }
+                    }
                   }
-                }
+                  .unsafeRunSync()
               }): Runnable))
             }
           }
@@ -302,7 +379,7 @@ object RemoteCache {
             )
             Left(
               new BleepException.Text(
-                s"${errorList.size} project(s) refused (non-portable analysis, or compiled from an unsafe seed):\n${errorList.map(e => s"  - $e").mkString("\n")}"
+                s"${errorList.size} project(s) refused (non-portable analysis, or not verified against their current inputs):\n${errorList.map(e => s"  - $e").mkString("\n")}"
               )
             )
           } else {
@@ -500,66 +577,4 @@ object RemoteCache {
         )
       )
 
-  /** After unpacking a project archive, write a fresh noop manifest stat'd against the local filesystem. The next compile then short-circuits via the pre-Zinc
-    * fast-path instead of going through a Zinc no-op compile. No-op on Windows (ctime unavailable) and on non-Scala projects.
-    */
-  private def regenerateManifest(
-      started: Started,
-      crossName: model.CrossProjectName,
-      projectPaths: ProjectPaths
-  ): Unit = {
-    if (!NoopManifestStore.ctimeAvailable) return
-
-    val resolved = started.resolvedProject(crossName)
-    val ecjVersion = started.build.explodedProjects(crossName).java.flatMap(_.ecjVersion).map(_.version)
-    val maybeLanguage = ProjectLanguage.fromResolvedScalaJava(resolved, ecjVersion)
-    if (maybeLanguage.isEmpty) return
-
-    val analysisFile = projectPaths.targetDir.resolve(".zinc").resolve("analysis.zip")
-    if (!Files.exists(analysisFile)) return
-
-    val sourceDirs = projectPaths.sourcesDirs.all(Usage.Compile).toSet
-    val sourceFiles = sourceDirs.toList.sorted.flatMap { dir =>
-      if (Files.isDirectory(dir))
-        scala.util
-          .Using(Files.walk(dir)) { stream =>
-            stream.toScala(List).filter(p => Files.isRegularFile(p) && (p.toString.endsWith(".scala") || p.toString.endsWith(".java")))
-          }
-          .getOrElse(Nil)
-      else Nil
-    }.toArray
-
-    // The compiler's directory: what zinc and the noop manifest know about. `classes` differs only for a post-compile project, whose script output is not
-    // the compiler's.
-    val classFiles =
-      if (Files.isDirectory(projectPaths.compilerOutput))
-        scala.util
-          .Using(Files.walk(projectPaths.compilerOutput)) { stream =>
-            stream.toScala(List).filter(p => Files.isRegularFile(p) && p.toString.endsWith(".class")).toSet
-          }
-          .getOrElse(Set.empty[Path])
-      else Set.empty[Path]
-
-    val deps = started.build.resolvedDependsOn.getOrElse(crossName, Set.empty)
-    val dependencyAnalyses = deps.iterator.flatMap { dep =>
-      val depPaths = started.projectPaths(dep)
-      val depAnalysis = depPaths.targetDir.resolve(".zinc").resolve("analysis.zip")
-      Some(depPaths.classes -> depAnalysis)
-    }.toMap
-
-    val result = ProjectCompileSuccess(projectPaths.compilerOutput, classFiles, Some(analysisFile))
-
-    NoopManifestStore.regenerateFromLocal(
-      analysisFile = analysisFile,
-      sourceDirs = sourceDirs,
-      sourceFiles = sourceFiles,
-      dependencyAnalyses = dependencyAnalyses,
-      language = maybeLanguage.get,
-      ecjVersion = ecjVersion,
-      determinants = OutputDeterminants.none,
-      result = result,
-      buildDir = started.buildPaths.buildDir
-    ): Unit
-    started.logger.debug(s"${crossName.value}: regenerated noop manifest")
-  }
 }
