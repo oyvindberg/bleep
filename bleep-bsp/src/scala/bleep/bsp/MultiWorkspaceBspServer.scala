@@ -4,6 +4,7 @@ import bleep.*
 import bleep.analysis.{
   CancellationToken,
   CompilationReason,
+  CompileInputs,
   CompilePhase,
   CompilerError,
   DiagnosticListener,
@@ -3207,20 +3208,6 @@ class MultiWorkspaceBspServer(
     }.guarantee(IO(unregisterOperation(workspace, taskId)))
   }
 
-  /** Compute dependency analysis file paths for a project's compile-time dependencies.
-    *
-    * Returns a map from each dependency's output directory to its Zinc analysis file. This is needed for Zinc to detect API changes in upstream projects and
-    * invalidate downstream classes accordingly. Without this, Zinc treats each project as having no dependencies, missing cross-project invalidation entirely.
-    */
-  private def computeDependencyAnalyses(started: Started, projectDeps: Set[CrossProjectName]): Map[Path, Path] =
-    projectDeps.flatMap { dep =>
-      val depOutputDir = started.projectPaths(dep).classes
-      val depTargetDir = started.buildPaths.variantBuildDir(dep)
-      val depAnalysisFile = depTargetDir.resolve(".zinc").resolve("analysis.zip")
-      if (java.nio.file.Files.exists(depAnalysisFile)) Some(depOutputDir -> depAnalysisFile)
-      else None
-    }.toMap
-
   /** Create a compile handler for use in DAG executors.
     *
     * Uses IO.race to race compilation against the kill signal. When the kill signal wins, IO.race cancels the compile fiber. Since ZincBridge uses
@@ -3259,10 +3246,15 @@ class MultiWorkspaceBspServer(
           // classpath is transitive, so an API change two hops upstream is just as breaking as
           // one hop. It is also invisible via the intermediate project's analysis mtime, because
           // an intermediate that is itself a noop never rewrites its analysis.zip.
-          val depAnalyses = computeDependencyAnalyses(started, started.build.transitiveDependenciesFor(compileTask.project).keySet)
-          val noopResult = config.language match {
-            case sl: ProjectLanguage.ScalaJava => ZincBridge.isNoop(config, sl, depAnalyses, None)
-            case _                             => None
+          val depAnalyses = CompileInputs.dependencyAnalyses(started, compileTask.project)
+          // `CompileInputs.language`, not `config.language` directly: a Java-only (or ECJ) project's `config.language` is `ProjectLanguage.JavaOnly`, which
+          // this match used to fall through on entirely — Java-only and ECJ projects never took the fast noop path, on every ordinary compile, not just
+          // after a pull/copy-state. `CompileInputs.language` converts a Java-only project the same way `JavacProjectCompiler.compile` does before it
+          // actually compiles one, so the same ScalaJava-shaped noop manifest check applies here too. The real `ecjVersion` (from the language itself, not
+          // a hardcoded `None`) is what lets an ECJ project's noop manifest ever match the one its own compile wrote.
+          val noopResult = CompileInputs.language(started, compileTask.project, apFlags) match {
+            case Some(sl) => ZincBridge.isNoop(config, sl, depAnalyses, sl.ecjVersion)
+            case None     => None
           }
           if (noopResult.isDefined) {
             // Say WHY nothing happened: without this event a noop's transcript is just Started/Finished, indistinguishable from a compile whose reason was
