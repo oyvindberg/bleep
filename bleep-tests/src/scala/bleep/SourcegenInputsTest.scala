@@ -35,10 +35,17 @@ class SourcegenInputsTest extends AnyFunSuite with Matchers {
       None
     )
 
-  /** Every build here pins one, because [[ProjectDigest.computeAll]] refuses to digest a build whose toolchain is whatever `java` is on PATH. Which JDK does
-    * not matter to these tests — they only ever compare two digests taken from builds that share it.
+  /** Every build here pins one, because [[Digests.of]] refuses to digest a build whose toolchain is whatever `java` is on PATH. Which JDK does not matter to
+    * these tests — they only ever compare two digests taken from builds that share it.
     */
   private val testJvm: model.Jvm = model.Jvm("temurin:17", None)
+
+  /** [[Digests.of]] for `build`, with this suite's standard replacements. */
+  private def digestsOf(build: model.Build, buildPaths: BuildPaths): Digests = Digests.of(build, buildPaths, replacementsFor(buildPaths))
+
+  /** `name`'s hex digest from `digests`, unwrapping the `Either` — every fixture in this file has a real `jvm:`. */
+  private def hex(digests: Digests, name: model.CrossProjectName): String =
+    digests.project(name).fold(e => fail(s"unexpected digest failure for ${name.value}: $e"), _.hex)
 
   private def makeBuild(projects: (String, model.Project)*): model.Build.Exploded =
     model.Build.Exploded(
@@ -81,9 +88,9 @@ class SourcegenInputsTest extends AnyFunSuite with Matchers {
       val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(scriptDef("scripts", "../schema"))))
       val build = makeBuild("scripts" -> model.Project.empty, "myapp" -> myapp)
 
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val before = hex(digestsOf(build, buildPaths), cpn("myapp"))
       writeSchema(workspace, "create table users (id int, email text)")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val after = hex(digestsOf(build, buildPaths), cpn("myapp"))
 
       after should not be before
     }
@@ -96,9 +103,9 @@ class SourcegenInputsTest extends AnyFunSuite with Matchers {
       val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(scriptDef("scripts"))))
       val build = makeBuild("scripts" -> model.Project.empty, "myapp" -> myapp)
 
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val before = hex(digestsOf(build, buildPaths), cpn("myapp"))
       writeSchema(workspace, "create table users (id int, email text)")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val after = hex(digestsOf(build, buildPaths), cpn("myapp"))
 
       // Nothing in the build mentions `schema/`, so nothing should. This is the control for the test above.
       after shouldBe before
@@ -113,12 +120,16 @@ class SourcegenInputsTest extends AnyFunSuite with Matchers {
       val doesNot = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(scriptDef("scripts"))))
       val build = makeBuild("scripts" -> model.Project.empty, "declares" -> declares, "does-not" -> doesNot)
 
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
+      // Forced immediately — `Digests` computes each project lazily on first `.project()` call, so an unforced `before` would observe the mutated
+      // schema file below instead of the state at this point.
+      val before = digestsOf(build, buildPaths)
+      val beforeDeclares = hex(before, cpn("declares"))
+      val beforeDoesNot = hex(before, cpn("does-not"))
       writeSchema(workspace, "create table users (id int, email text)")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
+      val after = digestsOf(build, buildPaths)
 
-      after(cpn("declares")) should not be before(cpn("declares"))
-      after(cpn("does-not")) shouldBe before(cpn("does-not"))
+      hex(after, cpn("declares")) should not be beforeDeclares
+      hex(after, cpn("does-not")) shouldBe beforeDoesNot
     }
   }
 
@@ -131,9 +142,9 @@ class SourcegenInputsTest extends AnyFunSuite with Matchers {
       val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(scriptDef("scripts"))))
       val build = makeBuild("scripts" -> scripts, "myapp" -> myapp)
 
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val before = hex(digestsOf(build, buildPaths), cpn("myapp"))
       writeSchema(workspace, "create table users (id int, email text)")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val after = hex(digestsOf(build, buildPaths), cpn("myapp"))
 
       after should not be before
     }
@@ -147,9 +158,9 @@ class SourcegenInputsTest extends AnyFunSuite with Matchers {
       val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(scriptDef("scripts"))))
       val build = makeBuild("scripts" -> scripts, "myapp" -> myapp)
 
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val before = hex(digestsOf(build, buildPaths), cpn("myapp"))
       writeSchema(workspace, "create table users (id int, email text)")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val after = hex(digestsOf(build, buildPaths), cpn("myapp"))
 
       after should not be before
     }
@@ -165,9 +176,9 @@ class SourcegenInputsTest extends AnyFunSuite with Matchers {
       val myapp = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(scriptDef("scripts"))))
       val build = makeBuild("scripts" -> scripts, "myapp" -> myapp)
 
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val before = hex(digestsOf(build, buildPaths), cpn("myapp"))
       Files.writeString(srcDir.resolve("Main.scala"), "object Main { val x = 1 }")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val after = hex(digestsOf(build, buildPaths), cpn("myapp"))
 
       after should not be before
     }
@@ -178,8 +189,8 @@ class SourcegenInputsTest extends AnyFunSuite with Matchers {
       val without = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(scriptDef("scripts"))))
       val with_ = model.Project.empty.copy(sourcegen = model.JsonSet(SortedSet(scriptDef("scripts", "../schema"))))
 
-      val d1 = ProjectDigest.computeAll(makeBuild("scripts" -> model.Project.empty, "myapp" -> without), buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
-      val d2 = ProjectDigest.computeAll(makeBuild("scripts" -> model.Project.empty, "myapp" -> with_), buildPaths, replacementsFor(buildPaths))(cpn("myapp"))
+      val d1 = hex(digestsOf(makeBuild("scripts" -> model.Project.empty, "myapp" -> without), buildPaths), cpn("myapp"))
+      val d2 = hex(digestsOf(makeBuild("scripts" -> model.Project.empty, "myapp" -> with_), buildPaths), cpn("myapp"))
 
       d1 should not be d2
     }

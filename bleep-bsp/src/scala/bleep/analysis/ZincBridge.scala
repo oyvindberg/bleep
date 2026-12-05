@@ -789,28 +789,11 @@ object ZincBridge {
     }
   }
 
-  private def collectSources(sourceDirs: Set[Path], buildDir: Path): Array[VirtualFile] = {
-    val dirs = removeNestedDirs(sourceDirs)
-    dirs.toArray.flatMap { srcDir =>
-      if (Files.isDirectory(srcDir)) {
-        scala.util
-          .Using(Files.walk(srcDir)) { stream =>
-            stream
-              .iterator()
-              .asScala
-              .filter(p => p.toString.endsWith(".scala") || p.toString.endsWith(".java"))
-              .filter(Files.isRegularFile(_))
-              .map(p => PlainVirtualFile(p, buildDir))
-              .toArray
-          }
-          .getOrElse(Array.empty[VirtualFile])
-      } else if (Files.exists(srcDir) && (srcDir.toString.endsWith(".scala") || srcDir.toString.endsWith(".java"))) {
-        Array(PlainVirtualFile(srcDir, buildDir))
-      } else {
-        Array.empty[VirtualFile]
-      }
-    }
-  }
+  /** The walk itself lives in [[CompileInputs.sourceFiles]], shared with the BSP dispatch noop pre-check — this just wraps each `Path` into the `VirtualFile`
+    * Zinc wants, which is a `ZincBridge`-local concern `bleep-core` has no reason to depend on Zinc's types for.
+    */
+  private def collectSources(sourceDirs: Set[Path], buildDir: Path): Array[VirtualFile] =
+    CompileInputs.sourceFiles(sourceDirs).map(p => PlainVirtualFile(p, buildDir))
 
   private def collectClassFiles(outputDir: Path): Set[Path] =
     if (Files.exists(outputDir)) {

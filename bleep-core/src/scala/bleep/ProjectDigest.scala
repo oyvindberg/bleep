@@ -3,13 +3,40 @@ package bleep
 import coursier.jvm.JvmChannel
 
 import java.nio.file.attribute.BasicFileAttributes
-import java.nio.file.{FileVisitResult, Files, Path, SimpleFileVisitor}
+import java.nio.file.{FileVisitResult, Files, NoSuchFileException, Path, SimpleFileVisitor}
 import java.security.MessageDigest
-import scala.collection.immutable.SortedMap
 import scala.collection.mutable
 import scala.jdk.StreamConverters.*
 
-/** Computes a per-project SHA-256 digest capturing everything that affects compilation output.
+/** A project's content digest, hex-encoded SHA-256 — the remote-cache key. See [[Digests]] for how one is computed. */
+final case class ProjectDigest(hex: String)
+
+/** One `sourcegen:` declaration's generator digest — see [[Digests.generator]]. Folded into the consuming project's own [[ProjectDigest]] in place of hashing
+  * that declaration's `generated-sources`/`generated-resources` directories directly.
+  */
+final case class GeneratorDigest(hex: String)
+
+/** One `sourcegen:` declaration, identified by the project that consumes it and the script that produces it — the key [[Digests.generator]] and
+  * [[DigestsAt.generator]] take.
+  */
+final case class SourcegenRef(consumer: model.CrossProjectName, script: model.ScriptDef.Main)
+
+/** The one failure mode digesting a project can run into that is not a bug: a file enumerated by the walk (git's index, or a plain filesystem walk) is gone by
+  * the time its content is actually read (a TOCTOU race against something else touching the working tree mid-request). Deliberately not [[BleepException]] —
+  * every caller ([[commands.Push]]/[[commands.Pull]], the BSP dispatch noop pre-check, copy-state) must explicitly decide what a vanished file means in its own
+  * context (retry? fail the request? skip the project?) rather than have that decision made implicitly by falling through a generic error channel built for
+  * unrelated failures.
+  */
+sealed trait DigestError
+object DigestError {
+  final case class FileVanished(path: Path) extends DigestError
+}
+
+/** Computes per-project SHA-256 digests capturing everything that affects compilation output, for the current working tree.
+  *
+  * One instance is meant to be built once per request (a BSP compile, a `remote-cache pull`/`push`, a copy-state clone) and reused for every project it is
+  * asked about during that request: the `git status`-equivalent walk ([[dirtyPaths]]) and each project's `yaml.encodeShortened` rendering are computed at most
+  * once per instance and shared, never once per project.
   *
   * The digest includes:
   *   - The bleep version
@@ -17,10 +44,10 @@ import scala.jdk.StreamConverters.*
   *   - Project configuration (deps, compiler flags, scala version, platform, etc.)
   *   - Source file content hashes (via `git ls-tree` for clean dirs, filesystem for dirty content) — excluding sourcegen output, see below
   *   - Resource file content hashes (affects key but resources are NOT cached) — excluding sourcegen output, see below
-  *   - Per `sourcegen:` declaration, a generator digest folded in place of that declaration's `generated-sources`/`generated-resources` directories: the script
-  *     project's own digest, each declared `inputs` project's digest, and the content of any `sourceGlobs` directories (see [[computeGeneratorDigest]]). A
+  *   - Per `sourcegen:` declaration, a [[GeneratorDigest]] folded in place of that declaration's `generated-sources`/`generated-resources` directories: the
+  *     script project's own digest, each declared `inputs` project's digest, and the content of any `sourceGlobs` directories (see [[generator]]). A
   *     generator's output is a deterministic function of those — never hashed directly, so computing this digest never requires the generator to have actually
-  *     run. This is also what [[RemoteCache]]'s generator-output cache keys its entries on.
+  *     run. This is also what [[commands.RemoteCache]]'s generator-output cache keys its entries on.
   *   - Transitive dependency project digests (if B depends on A, B's digest includes A's digest)
   *   - Indirect dependency project digests ([[model.IndirectDependency]]): whatever compiles or rewrites this project's code, other than a sourcegen script —
   *     those are folded via the generator digest above instead
@@ -29,12 +56,16 @@ import scala.jdk.StreamConverters.*
   * what makes the digest a portable cache key — two checkouts of the same commit at different absolute paths, on different operating systems, must agree. Any
   * new input has to meet the same bar, which is why `sourceGlobs` directories are hashed exactly like source directories rather than, say, by mtime.
   *
-  * Computed bottom-up through the dependency DAG so leaf projects are digested first.
+  * Computed bottom-up through the dependency DAG so leaf projects are digested first (memoized per instance: computing a dependent recomputes nothing already
+  * computed for its dependencies).
   *
   * For performance on large repos, uses `git ls-tree` to get precomputed content hashes when the working tree is clean for a directory. Falls back to
-  * filesystem hashing for directories with uncommitted changes or generated sources not tracked by git. For a historical ref (see [[computeAllAt]]), a
-  * directory inside a git submodule is resolved through the submodule's own history instead (see [[gitLsTreeThroughSubmodules]]) — `git ls-tree` never descends
-  * into one from the superproject, at any ref, no matter how deep `-r` is asked to go.
+  * filesystem hashing for directories with uncommitted changes or generated sources not tracked by git.
+  *
+  * A file enumerated by either walk can vanish before its content is actually read (another process touching the working tree concurrently). That is the *only*
+  * failure this threads as [[DigestError]] rather than a thrown exception: the one narrow catch, around the `Files.readAllBytes` call in
+  * [[Digests.hashFilesystem]], converts `NoSuchFileException` to `Left(DigestError.FileVanished(path))` and nothing else — every other IO exception keeps
+  * propagating as a real throw.
   *
   * ==Why the JVM is in here==
   *
@@ -42,7 +73,7 @@ import scala.jdk.StreamConverters.*
   * project digest at all: `bleep remote-cache pull` happily served classes compiled by the previous JDK, and nothing anywhere reported a change. Both the name
   * and the index url are hashed, because the index is what maps a name like `temurin:21` to an actual distribution — point it at a different index and the same
   * name is a different JDK. A build with no `jvm:` cannot be digested at all: the toolchain is then whatever `java` happens to be on `PATH`, which is not an
-  * input we can hash, so [[computeAll]] throws instead of pretending the toolchain is known.
+  * input we can hash, so [[Digests.of]] throws instead of pretending the toolchain is known.
   *
   * ==Why `resolvers:` is deliberately NOT in here==
   *
@@ -52,322 +83,198 @@ import scala.jdk.StreamConverters.*
   * dependency, buying nothing in return. The one case it would catch — two repositories serving different bytes under one coordinate — is a supply-chain
   * incident, not a cache-correctness problem, and a cache key is the wrong place to defend against it.
   */
-object ProjectDigest {
+final class Digests private (build: model.Build, buildPaths: BuildPaths, baseReplacements: model.Replacements) {
 
-  /** Compute digests for all projects in the build.
-    *
-    * @return
-    *   map from project name to hex-encoded SHA-256 digest
-    */
-  def computeAll(
-      build: model.Build,
-      buildPaths: BuildPaths,
-      baseReplacements: model.Replacements
-  ): SortedMap[model.CrossProjectName, String] = {
-    val digests = mutable.Map.empty[model.CrossProjectName, String]
-
-    // The toolchain JDK is a build-level input shared by every project. Determined once, up front, so a build without one fails before any hashing happens.
-    val jvm: model.Jvm = build.jvm.getOrElse(
-      throw new BleepException.Text(
-        s"no `jvm:` in ${BuildLoader.BuildFileName}. Compilation output depends on which JDK compiles it, so a build which leaves that to whatever `java` is on PATH cannot be given a content digest. Pin the toolchain, for instance:\n  jvm:\n    name: graalvm-community:24.0.1"
-      )
+  // The toolchain JDK is a build-level input shared by every project. Determined once, up front, so a build without one fails before any hashing happens —
+  // and before this instance is usable at all, matching the old eager-per-call behavior of `ProjectDigest.computeAll`.
+  private val jvm: model.Jvm = build.jvm.getOrElse(
+    throw new BleepException.Text(
+      s"no `jvm:` in ${BuildLoader.BuildFileName}. Compilation output depends on which JDK compiles it, so a build which leaves that to whatever `java` is on PATH cannot be given a content digest. Pin the toolchain, for instance:\n  jvm:\n    name: graalvm-community:24.0.1"
     )
-    // `index` selects the channel a name like `temurin:21` is looked up in. `None` means coursier's default index, which is exactly what [[FetchJvm]] resolves
-    // it to, so hash that url rather than a stand-in for "unset" — an explicitly configured default index is the same toolchain as an omitted one.
-    val jvmIndex: String = jvm.index.getOrElse(JvmChannel.gitHubIndexUrl)
+  )
+  // `index` selects the channel a name like `temurin:21` is looked up in. `None` means coursier's default index, which is exactly what [[FetchJvm]] resolves
+  // it to, so hash that url rather than a stand-in for "unset" — an explicitly configured default index is the same toolchain as an omitted one.
+  private val jvmIndex: String = jvm.index.getOrElse(JvmChannel.gitHubIndexUrl)
 
-    // Pre-compute set of dirty paths once (much cheaper than per-directory git status calls)
-    val dirtyPaths = gitDirtyPaths(buildPaths.buildDir)
+  // One `git status`-equivalent call for this whole instance, shared by every project it digests in this request — not one per project.
+  private lazy val dirtyPaths: Option[Set[Path]] = Digests.gitDirtyPaths(buildPaths.buildDir)
 
-    // Bottom-up: compute leaves first, then projects that depend on them
-    def compute(crossName: model.CrossProjectName): String =
-      digests.getOrElseUpdate(
-        crossName, {
-          val project = build.explodedProjects(crossName)
-          val projectPaths = buildPaths.project(crossName, project, build.crossPlatforms(crossName.name), baseReplacements)
+  // `yaml.encodeShortened` is deterministic per project but not free; memoized per instance alongside `dirtyPaths`.
+  private val configYamlCache = mutable.Map.empty[model.CrossProjectName, String]
+  private def configYaml(crossName: model.CrossProjectName, project: model.Project): String =
+    configYamlCache.getOrElseUpdate(
+      crossName, {
+        // Excludes what cannot change a class file: `publish`, and `stamp` — declaring a stamp only decides what gets written into the artifact, so turning
+        // one on must not evict the project's cache entry. And `extends`: the project is already exploded, so the templates' settings are in it; their names
+        // are only how the build file spells them, and renaming or inlining one changes no output.
+        val configForDigest = project.copy(publish = None, stamp = model.JsonSet.empty, `extends` = model.JsonSet.empty)
+        yaml.encodeShortened(configForDigest)
+      }
+    )
 
-          val md = MessageDigest.getInstance("SHA-256")
+  private val projectCache = mutable.Map.empty[model.CrossProjectName, Either[DigestError, ProjectDigest]]
+  private val generatorCache = mutable.Map.empty[SourcegenRef, Either[DigestError, GeneratorDigest]]
 
-          // 0. Bleep version (different versions produce different compilation output)
-          md.update(build.$version.value.getBytes("UTF-8"))
+  /** `crossName`'s content digest. Memoized: computing a dependent's digest never recomputes one already computed for this instance. */
+  def project(crossName: model.CrossProjectName): Either[DigestError, ProjectDigest] =
+    projectCache.getOrElseUpdate(crossName, computeProject(crossName))
 
-          // 1. Build-level toolchain JVM (a different JDK produces different class files, and `jvm:` reaches no project's config)
-          md.update(jvm.name.getBytes("UTF-8"))
-          md.update(jvmIndex.getBytes("UTF-8"))
+  /** One `sourcegen:` declaration's generator digest — see the class doc comment. */
+  def generator(ref: SourcegenRef): Either[DigestError, GeneratorDigest] =
+    generatorCache.getOrElseUpdate(ref, computeGenerator(ref))
 
-          // 2. Project config (deterministic YAML). Excludes what cannot change a class file: `publish`, and `stamp` — declaring a stamp only decides what
-          // gets written into the artifact, so turning one on must not evict the project's cache entry. And `extends`: the project is already exploded, so
-          // the templates' settings are in it; their names are only how the build file spells them, and renaming or inlining one changes no output.
-          val configForDigest = project.copy(publish = None, stamp = model.JsonSet.empty, `extends` = model.JsonSet.empty)
-          val configYaml = yaml.encodeShortened(configForDigest)
-          md.update(configYaml.getBytes("UTF-8"))
+  private def computeProject(crossName: model.CrossProjectName): Either[DigestError, ProjectDigest] = {
+    val proj = build.explodedProjects(crossName)
+    val projectPaths = buildPaths.project(crossName, proj, build.crossPlatforms(crossName.name), baseReplacements)
 
-          // 3. Source file content hashes, excluding sourcegen output (folded via its own generator digest in step 5 instead — see below)
-          hashDirectories(md, buildPaths.buildDir, projectPaths.sourcesDirs.all(Usage.Input) -- projectPaths.sourcesDirs.generated.values, dirtyPaths)
+    val md = MessageDigest.getInstance("SHA-256")
 
-          // 4. Resource file content hashes (affects digest, but resources are not cached), same exclusion as step 3
-          hashDirectories(md, buildPaths.buildDir, projectPaths.resourcesDirs.all(Usage.Input) -- projectPaths.resourcesDirs.generated.values, dirtyPaths)
+    // 0. Bleep version (different versions produce different compilation output)
+    md.update(build.$version.value.getBytes("UTF-8"))
 
-          // 5. Per sourcegen declaration, a generator digest folded in place of hashing `generated-sources`/`generated-resources` directly — see
-          // [[computeGeneratorDigest]]. Requires the generator to have actually run only when its output is actually missing from disk at compile time,
-          // never merely to compute this digest.
-          project.sourcegen.values.toList.foreach { case s: model.ScriptDef.Main =>
-            md.update(computeGeneratorDigest(buildPaths.buildDir, s, projectPaths, dirtyPaths, compute).getBytes("UTF-8"))
-          }
+    // 1. Build-level toolchain JVM (a different JDK produces different class files, and `jvm:` reaches no project's config)
+    md.update(jvm.name.getBytes("UTF-8"))
+    md.update(jvmIndex.getBytes("UTF-8"))
 
-          // 6. Transitive dependency digests (sorted for determinism)
-          val deps = build.resolvedDependsOn.getOrElse(crossName, Set.empty)
-          deps.toList.sorted.foreach { dep =>
-            md.update(compute(dep).getBytes("UTF-8"))
-          }
+    // 2. Project config (deterministic YAML, memoized — see `configYaml`)
+    md.update(configYaml(crossName, proj).getBytes("UTF-8"))
 
-          // 7. Indirect dependency digests other than a sourcegen script or its inputs (those are folded via step 5 instead): a compiler, a post-compile
-          // script, or its inputs, each decide this project's output without reaching its classpath.
-          build.resolvedIndirectDependencies(crossName).foreach {
-            case dep if isSourcegenReason(dep.reason) => ()
-            case dep                                  => md.update(compute(dep.project).getBytes("UTF-8"))
-          }
-
-          Checksums.byteArrayToHexString(md.digest())
-        }
+    for {
+      // 3. Source file content hashes, excluding sourcegen output (folded via its own generator digest in step 5 instead — see below)
+      _ <- Digests.hashDirectories(md, buildPaths.buildDir, projectPaths.sourcesDirs.all(Usage.Input) -- projectPaths.sourcesDirs.generated.values, dirtyPaths)
+      // 4. Resource file content hashes (affects digest, but resources are not cached), same exclusion as step 3
+      _ <- Digests.hashDirectories(
+        md,
+        buildPaths.buildDir,
+        projectPaths.resourcesDirs.all(Usage.Input) -- projectPaths.resourcesDirs.generated.values,
+        dirtyPaths
       )
-
-    build.explodedProjects.keys.foreach(compute)
-    SortedMap.from(digests)
+      // 5. Per sourcegen declaration, a generator digest folded in place of hashing `generated-sources`/`generated-resources` directly — see [[generator]].
+      // Requires the generator to have actually run only when its output is actually missing from disk at compile time, never merely to compute this digest.
+      _ <- proj.sourcegen.values.toList.foldLeft[Either[DigestError, Unit]](Right(())) { (acc, scriptDef) =>
+        // `ScriptDef` has exactly one case today (`Main`); matched rather than `.collect`-filtered so a future second case fails loudly here instead of
+        // silently vanishing from the digest.
+        val s: model.ScriptDef.Main = scriptDef match { case m: model.ScriptDef.Main => m }
+        acc.flatMap(_ => generator(SourcegenRef(crossName, s)).map(g => md.update(g.hex.getBytes("UTF-8"))))
+      }
+      // 6. Transitive dependency digests (sorted for determinism)
+      _ <- build.resolvedDependsOn.getOrElse(crossName, Set.empty).toList.sorted.foldLeft[Either[DigestError, Unit]](Right(())) { (acc, dep) =>
+        acc.flatMap(_ => project(dep).map(d => md.update(d.hex.getBytes("UTF-8"))))
+      }
+      // 7. Indirect dependency digests other than a sourcegen script or its inputs (those are folded via step 5 instead): a compiler, a post-compile script,
+      // or its inputs, each decide this project's output without reaching its classpath.
+      _ <- build.resolvedIndirectDependencies(crossName).toList.foldLeft[Either[DigestError, Unit]](Right(())) {
+        case (acc, dep) if Digests.isSourcegenReason(dep.reason) => acc
+        case (acc, dep)                                          => acc.flatMap(_ => project(dep.project).map(d => md.update(d.hex.getBytes("UTF-8"))))
+      }
+    } yield ProjectDigest(Checksums.byteArrayToHexString(md.digest()))
   }
 
-  /** Like [[computeAll]], but as of a historical commit rather than the working tree — used by `bleep remote-cache pull --unsafe-seed-ref` to find a cache
-    * entry pushed at an ancestor commit that can seed Zinc's incremental compiler after an exact-digest miss.
+  /** A digest for one sourcegen declaration's output, as consumed by `ref.consumer` — what [[commands.RemoteCache]] keys its generator-output cache entries on,
+    * and what [[computeProject]] folds in place of hashing that declaration's `generated-sources`/`generated-resources` directories directly.
     *
-    * Reuses the *current* exploded project model (config, dependency graph) for every project; only source/resource/sourceGlobs content is read as of `ref`
-    * instead of the working tree. This is a deliberate approximation, not a shortcut taken for lack of a better one: if a project's own config changed since
-    * `ref`, the digest computed here will not equal what was actually pushed back then — but a wrong digest only ever misses the lookup, since the cache is
-    * content-addressed. It can never produce a false hit. Reconstructing the historical build model (re-exploding `bleep.yaml` as it stood at `ref`, were it to
-    * have changed) is not attempted, because the only thing it would buy is a few more true hits, never a safer one.
-    *
-    * A project's digest is left out of the result (rather than guessed at) when any of its source/resource/sourceGlobs directories currently holds real content
-    * that git has nothing tracked under at `ref` — generated/gitignored output, or a project created after `ref`. There is no way to know what such a directory
-    * held at a past commit without checking it out, and silently hashing the current filesystem under a historical label would produce a digest that
-    * corresponds to no build that ever actually ran.
-    *
-    * @return
-    *   map from project name to hex-encoded SHA-256 digest, omitting projects whose digest-at-`ref` could not be determined
+    * Deliberately independent of everything else about the consuming project: only the generator's own declared inputs decide what it produces — the script
+    * project's digest (recursively, via [[project]], so a change to the generator's own implementation busts this too), each declared `inputs` project's
+    * digest, and the content of any `sourceGlobs` directories (resolved against the consumer, since a declaration can point `sourceGlobs` at consumer-specific
+    * paths). This is a deliberate equivalence, not an approximation: a sourcegen script is required to be a deterministic function of exactly these inputs for
+    * any of this digest's existing invalidation to be sound at all (it already trusts that a generator produces the same output from the same inputs on every
+    * machine, just as it trusts the Scala/Java compiler to) — so hashing the inputs here is equivalent to hashing the real output bytes, and unlike the real
+    * bytes, never requires the generator to have actually run.
     */
-  def computeAllAt(
-      build: model.Build,
-      buildPaths: BuildPaths,
-      ref: String,
-      baseReplacements: model.Replacements
-  ): SortedMap[model.CrossProjectName, String] = {
-    val digests = mutable.Map.empty[model.CrossProjectName, Option[String]]
+  private def computeGenerator(ref: SourcegenRef): Either[DigestError, GeneratorDigest] = {
+    val SourcegenRef(crossName, script) = ref
+    val proj = build.explodedProjects(crossName)
+    val consumerPaths = buildPaths.project(crossName, proj, build.crossPlatforms(crossName.name), baseReplacements)
 
-    val jvm: model.Jvm = build.jvm.getOrElse(
-      throw new BleepException.Text(
-        s"no `jvm:` in ${BuildLoader.BuildFileName}. Compilation output depends on which JDK compiles it, so a build which leaves that to whatever `java` is on PATH cannot be given a content digest. Pin the toolchain, for instance:\n  jvm:\n    name: graalvm-community:24.0.1"
-      )
-    )
-    val jvmIndex: String = jvm.index.getOrElse(JvmChannel.gitHubIndexUrl)
+    val md = MessageDigest.getInstance("SHA-256")
+    md.update(script.main.getBytes("UTF-8"))
 
-    def compute(crossName: model.CrossProjectName): Option[String] =
-      digests.getOrElseUpdate(
-        crossName, {
-          val project = build.explodedProjects(crossName)
-          val projectPaths = buildPaths.project(crossName, project, build.crossPlatforms(crossName.name), baseReplacements)
-
-          val md = MessageDigest.getInstance("SHA-256")
-          md.update(build.$version.value.getBytes("UTF-8"))
-          md.update(jvm.name.getBytes("UTF-8"))
-          md.update(jvmIndex.getBytes("UTF-8"))
-
-          val configForDigest = project.copy(publish = None, stamp = model.JsonSet.empty, `extends` = model.JsonSet.empty)
-          md.update(yaml.encodeShortened(configForDigest).getBytes("UTF-8"))
-
-          // Same exclusion as [[computeAll]]'s steps 3/4: generated output is folded via its own generator digest below, never hashed directly — which is
-          // exactly what lets a project whose generated output isn't git-tracked (every one of them) still get a historical digest at all.
-          val ownContentResolvable =
-            hashDirectoriesAt(md, buildPaths.buildDir, ref, projectPaths.sourcesDirs.all(Usage.Input) -- projectPaths.sourcesDirs.generated.values) &&
-              hashDirectoriesAt(md, buildPaths.buildDir, ref, projectPaths.resourcesDirs.all(Usage.Input) -- projectPaths.resourcesDirs.generated.values)
-
-          if (!ownContentResolvable) None
-          else {
-            val sourcegenDigests: List[Option[String]] = project.sourcegen.values.toList.collect { case s: model.ScriptDef.Main =>
-              computeGeneratorDigestAt(buildPaths.buildDir, ref, s, projectPaths, compute)
-            }
-
-            val deps = build.resolvedDependsOn.getOrElse(crossName, Set.empty)
-            val depDigests = deps.toList.sorted.map(compute)
-            val indirectDigests = build.resolvedIndirectDependencies(crossName).toList.collect {
-              case dep if !isSourcegenReason(dep.reason) => compute(dep.project)
-            }
-
-            if ((depDigests ++ indirectDigests ++ sourcegenDigests).exists(_.isEmpty)) None
-            else {
-              // Folded in the same order as computeAll's steps 5/6/7: sourcegen digests, then deps, then non-sourcegen indirect deps. MessageDigest is
-              // order-sensitive, so this isn't cosmetic — a different fold order here would make this function disagree with computeAll on identical
-              // inputs, which defeats the one thing it exists to do (reproduce a digest a real push could have produced).
-              sourcegenDigests.foreach(d => md.update(d.get.getBytes("UTF-8")))
-              (depDigests ++ indirectDigests).foreach(d => md.update(d.get.getBytes("UTF-8")))
-              Some(Checksums.byteArrayToHexString(md.digest()))
-            }
-          }
-        }
-      )
-
-    build.explodedProjects.keys.foreach(compute)
-    SortedMap.from(digests.collect { case (crossName, Some(digest)) => crossName -> digest })
+    for {
+      scriptDigest <- project(script.project)
+      _ = md.update(scriptDigest.hex.getBytes("UTF-8"))
+      _ <- script.inputs.values.toList.sorted.foldLeft[Either[DigestError, Unit]](Right(())) { (acc, p) =>
+        acc.flatMap(_ => project(p).map(d => md.update(d.hex.getBytes("UTF-8"))))
+      }
+      _ <- Digests.hashDirectories(md, buildPaths.buildDir, ProjectInputs.declaredSourcegenInputs(script, consumerPaths).toSet, dirtyPaths)
+    } yield GeneratorDigest(Checksums.byteArrayToHexString(md.digest()))
   }
+}
 
-  private def isSourcegenReason(reason: model.IndirectDependency.Reason): Boolean = reason match {
+object Digests {
+
+  /** One [[Digests]] instance for the current working tree, meant to be built once per request and shared across every project it is asked about during that
+    * request.
+    */
+  def of(build: model.Build, paths: BuildPaths, baseReplacements: model.Replacements): Digests =
+    new Digests(build, paths, baseReplacements)
+
+  /** Like [[of]], but as of a historical commit rather than the working tree — used by `bleep remote-cache pull --unsafe-seed-ref` to find a cache entry pushed
+    * at an ancestor commit that can seed Zinc's incremental compiler after an exact-digest miss.
+    */
+  def at(build: model.Build, paths: BuildPaths, ref: String, baseReplacements: model.Replacements): DigestsAt =
+    new DigestsAt(build, paths, ref, baseReplacements)
+
+  private[bleep] def isSourcegenReason(reason: model.IndirectDependency.Reason): Boolean = reason match {
     case _: model.IndirectDependency.Reason.Sourcegen      => true
     case _: model.IndirectDependency.Reason.SourcegenInput => true
     case _                                                 => false
   }
-
-  /** Every `(consumer, declaration)` pair for sourcegen entries across the build. Declarations live on [[model.Project.sourcegen]] per-project, not in one
-    * global list, so this is the one place that walks every project asking "do you have one".
-    */
-  private def allSourcegenEntries(build: model.Build): List[(model.CrossProjectName, model.ScriptDef.Main)] =
-    build.explodedProjects.toList.flatMap { case (crossName, project) =>
-      project.sourcegen.values.toList.collect { case s: model.ScriptDef.Main => crossName -> s }
-    }
-
-  /** A digest for one sourcegen declaration's output, as consumed by `consumerPaths`'s project — what [[RemoteCache]] keys its generator-output cache entries
-    * on, and what [[computeAll]] folds in place of hashing that declaration's `generated-sources`/`generated-resources` directories directly.
-    *
-    * Deliberately independent of everything else about the consuming project: only the generator's own declared inputs decide what it produces — the script
-    * project's digest (recursively, via `resolveDigest`, so a change to the generator's own implementation busts this too), each declared `inputs` project's
-    * digest, and the content of any `sourceGlobs` directories (resolved against the consumer, since a declaration can point `sourceGlobs` at consumer-specific
-    * paths). This is a deliberate equivalence, not an approximation: a sourcegen script is required to be a deterministic function of exactly these inputs for
-    * any of bleep's existing digest-based invalidation to be sound at all (today's [[ProjectDigest]] already trusts that a generator produces the same output
-    * from the same inputs on every machine, just as it trusts the Scala/Java compiler to) — so hashing the inputs here is equivalent to hashing the real output
-    * bytes, and unlike the real bytes, never requires the generator to have actually run.
-    */
-  private def computeGeneratorDigest(
-      buildDir: Path,
-      script: model.ScriptDef.Main,
-      consumerPaths: ProjectPaths,
-      dirtyPaths: Option[Set[Path]],
-      resolveDigest: model.CrossProjectName => String
-  ): String = {
-    val md = MessageDigest.getInstance("SHA-256")
-    md.update(script.main.getBytes("UTF-8"))
-    md.update(resolveDigest(script.project).getBytes("UTF-8"))
-    script.inputs.values.toList.sorted.foreach(p => md.update(resolveDigest(p).getBytes("UTF-8")))
-    hashDirectories(md, buildDir, ProjectInputs.declaredSourcegenInputs(script, consumerPaths).toSet, dirtyPaths)
-    Checksums.byteArrayToHexString(md.digest())
-  }
-
-  /** Like [[computeGeneratorDigest]], but as of a historical ref — see [[computeAllAt]] for why this can come back empty rather than guessing. Unlike
-    * [[computeAllAt]]'s own refusal (which is unavoidable for actual generated content, never git-tracked), this one only fails when the generator's own
-    * declared inputs — ordinary projects and `sourceGlobs`, almost always git-tracked — cannot be resolved as of `ref`.
-    */
-  private def computeGeneratorDigestAt(
-      buildDir: Path,
-      ref: String,
-      script: model.ScriptDef.Main,
-      consumerPaths: ProjectPaths,
-      resolveDigest: model.CrossProjectName => Option[String]
-  ): Option[String] = {
-    val md = MessageDigest.getInstance("SHA-256")
-    md.update(script.main.getBytes("UTF-8"))
-
-    val depDigests = (script.project :: script.inputs.values.toList.sorted).map(resolveDigest)
-    if (depDigests.exists(_.isEmpty)) None
-    else {
-      depDigests.foreach(d => md.update(d.get.getBytes("UTF-8")))
-      if (hashDirectoriesAt(md, buildDir, ref, ProjectInputs.declaredSourcegenInputs(script, consumerPaths).toSet))
-        Some(Checksums.byteArrayToHexString(md.digest()))
-      else None
-    }
-  }
-
-  /** A generator digest (see [[computeGeneratorDigest]]) for every sourcegen declaration in the build, as of the working tree. Used by
-    * `bleep remote-cache pull`/`push` to populate or publish generated output *before* a consuming project's own digest is computed — which is what lets the
-    * cache serve a project with a sourcegen dependency without ever having run the generator locally first.
-    *
-    * `projectDigests` supplies already-computed project digests rather than recomputing them, so this never duplicates [[computeAll]]'s own bottom-up walk;
-    * pass it the result of a single prior call to [[computeAll]].
-    */
-  def computeSourcegenDigests(
-      build: model.Build,
-      buildPaths: BuildPaths,
-      projectDigests: model.CrossProjectName => String,
-      baseReplacements: model.Replacements
-  ): Map[(model.CrossProjectName, model.ScriptDef.Main), String] = {
-    val dirtyPaths = gitDirtyPaths(buildPaths.buildDir)
-    allSourcegenEntries(build).map { case (crossName, script) =>
-      val project = build.explodedProjects(crossName)
-      val consumerPaths = buildPaths.project(crossName, project, build.crossPlatforms(crossName.name), baseReplacements)
-      (crossName, script) -> computeGeneratorDigest(buildPaths.buildDir, script, consumerPaths, dirtyPaths, projectDigests)
-    }.toMap
-  }
-
-  /** Like [[computeSourcegenDigests]], but as of a historical ref — pass the result of a prior call to [[computeAllAt]] (as `.get`) as `projectDigestsAt`.
-    * Omits declarations whose digest-at-`ref` could not be determined, same convention as [[computeAllAt]] itself.
-    */
-  def computeSourcegenDigestsAt(
-      build: model.Build,
-      buildPaths: BuildPaths,
-      ref: String,
-      projectDigestsAt: model.CrossProjectName => Option[String],
-      baseReplacements: model.Replacements
-  ): Map[(model.CrossProjectName, model.ScriptDef.Main), String] =
-    allSourcegenEntries(build).flatMap { case (crossName, script) =>
-      val project = build.explodedProjects(crossName)
-      val consumerPaths = buildPaths.project(crossName, project, build.crossPlatforms(crossName.name), baseReplacements)
-      computeGeneratorDigestAt(buildPaths.buildDir, ref, script, consumerPaths, projectDigestsAt).map(d => (crossName, script) -> d)
-    }.toMap
 
   /** Hash all files under the given directories into the MessageDigest.
     *
     * For each directory: if the working tree is clean (no dirty files under it), uses `git ls-tree` for precomputed content hashes (fast, no file I/O).
     * Otherwise falls back to filesystem hashing.
     */
-  private def hashDirectories(
+  private[bleep] def hashDirectories(
       md: MessageDigest,
       buildDir: Path,
       dirs: collection.Set[Path],
       dirtyPaths: Option[Set[Path]]
-  ): Unit =
-    dirs.toList.sorted.foreach { dir =>
-      if (Files.isDirectory(dir)) {
-        val isDirty = dirtyPaths match {
-          case Some(dirty) => dirty.exists(_.startsWith(dir))
-          case None        => true // not in a git repo, always use filesystem
-        }
+  ): Either[DigestError, Unit] =
+    dirs.toList.sorted.foldLeft[Either[DigestError, Unit]](Right(())) { (acc, dir) =>
+      acc.flatMap { _ =>
+        if (!Files.isDirectory(dir)) Right(())
+        else {
+          val isDirty = dirtyPaths match {
+            case Some(dirty) => dirty.exists(_.startsWith(dir))
+            case None        => true // not in a git repo, always use filesystem
+          }
 
-        if (!isDirty) {
-          // Clean directory — use git blob hashes (fast, no file I/O)
-          val gitHashes = gitLsTree(buildDir, "HEAD", dir)
-          if (gitHashes.nonEmpty) {
-            // git ls-tree returns paths relative to repo root with '/' separators on every OS.
-            // Normalize the dir prefix so the strip works on Windows.
-            val dirRelToRepo = buildDir.relativize(dir).toString.replace('\\', '/')
-            val dirPrefix = if (dirRelToRepo.isEmpty) "" else dirRelToRepo + "/"
-            gitHashes.foreach { case (repoRelPath, hash) =>
-              val relPath = if (repoRelPath.startsWith(dirPrefix)) repoRelPath.substring(dirPrefix.length) else repoRelPath
-              md.update(relPath.getBytes("UTF-8"))
-              md.update(hash.getBytes("UTF-8"))
+          if (!isDirty) {
+            // Clean directory — use git blob hashes (fast, no file I/O)
+            val gitHashes = gitLsTree(buildDir, "HEAD", dir)
+            if (gitHashes.nonEmpty) {
+              // git ls-tree returns paths relative to repo root with '/' separators on every OS.
+              // Normalize the dir prefix so the strip works on Windows.
+              val dirRelToRepo = buildDir.relativize(dir).toString.replace('\\', '/')
+              val dirPrefix = if (dirRelToRepo.isEmpty) "" else dirRelToRepo + "/"
+              gitHashes.foreach { case (repoRelPath, hash) =>
+                val relPath = if (repoRelPath.startsWith(dirPrefix)) repoRelPath.substring(dirPrefix.length) else repoRelPath
+                md.update(relPath.getBytes("UTF-8"))
+                md.update(hash.getBytes("UTF-8"))
+              }
+              Right(())
+            } else {
+              // Directory exists but git doesn't know about it (generated sources)
+              hashFilesystem(buildDir, md, dir)
             }
           } else {
-            // Directory exists but git doesn't know about it (generated sources)
+            // Dirty directory — must read from filesystem to capture uncommitted changes
             hashFilesystem(buildDir, md, dir)
           }
-        } else {
-          // Dirty directory — must read from filesystem to capture uncommitted changes
-          hashFilesystem(buildDir, md, dir)
         }
       }
     }
 
   /** Like [[hashDirectories]], but for a historical ref: no dirty-tree overlay, no filesystem fallback. Returns `false` the moment a directory currently holds
     * real file content that git has nothing tracked under at `ref` — that content cannot be known as of a past commit, so the caller must discard whatever has
-    * been hashed into `md` so far rather than pass off current bytes as historical ones.
+    * been hashed into `md` so far rather than pass off current bytes as historical ones. Deliberately `Boolean`, not [[DigestError]]: "untracked at this ref"
+    * is an expected, common outcome (every generated directory, every project created after `ref`), not the rare TOCTOU race [[DigestError]] exists for.
     *
     * @return
     *   `true` if every directory's content as of `ref` was fully known (possibly empty)
     */
-  private def hashDirectoriesAt(
+  private[bleep] def hashDirectoriesAt(
       md: MessageDigest,
       buildDir: Path,
       ref: String,
@@ -540,8 +447,12 @@ object ProjectDigest {
     * and critically a nested git worktree or any other embedded repository, which is always expected to be gitignored) never enters the digest. Only when there
     * is no git repository at all to ask does this fall back to a plain walk, with an explicit check that still refuses to descend into a nested repository's
     * own working directory — the one case with no ignore rules to lean on at all.
+    *
+    * The *only* JVM-exception boundary in this whole surface: a narrow catch of `NoSuchFileException` around the `Files.readAllBytes` call below, converting it
+    * to `Left(DigestError.FileVanished(path))` (D4). Every other exception this can throw (permission errors, I/O errors, …) keeps propagating as a real throw
+    * — broadening this catch would silently fold unrelated failures into the one error channel that exists for a specific, anticipated race.
     */
-  private def hashFilesystem(buildDir: Path, md: MessageDigest, dir: Path): Unit = {
+  private def hashFilesystem(buildDir: Path, md: MessageDigest, dir: Path): Either[DigestError, Unit] = {
     val dirRelToRepo = buildDir.relativize(dir).toString.replace('\\', '/')
     val dirPrefix = if (dirRelToRepo.isEmpty) "" else dirRelToRepo + "/"
 
@@ -565,11 +476,18 @@ object ProjectDigest {
       // the whole point of it. Unix ordering is unchanged (comparing full paths that share a prefix is equivalent to comparing the relative parts), so only
       // the previously-wrong Windows digests move.
       .sortBy { case (relPath, _) => relPath }
-      .foreach { case (relPath, file) =>
-        val content = Files.readAllBytes(file)
-        val blobHash = gitBlobHash(content)
-        md.update(relPath.getBytes("UTF-8"))
-        md.update(blobHash.getBytes("UTF-8"))
+      .foldLeft[Either[DigestError, Unit]](Right(())) { case (acc, (relPath, file)) =>
+        acc.flatMap { _ =>
+          try {
+            val content = Files.readAllBytes(file)
+            val blobHash = gitBlobHash(content)
+            md.update(relPath.getBytes("UTF-8"))
+            md.update(blobHash.getBytes("UTF-8"))
+            Right(())
+          } catch {
+            case _: NoSuchFileException => Left(DigestError.FileVanished(file))
+          }
+        }
       }
   }
 
@@ -635,5 +553,103 @@ object ProjectDigest {
     sha1.update(header.getBytes("UTF-8"))
     sha1.update(content)
     Checksums.byteArrayToHexString(sha1.digest())
+  }
+}
+
+/** Like [[Digests]], but every project/generator digest is computed as of a historical commit rather than the working tree — see [[Digests.at]].
+  *
+  * Reuses the *current* exploded project model (config, dependency graph) for every project; only source/resource/sourceGlobs content is read as of `ref`
+  * instead of the working tree. This is a deliberate approximation, not a shortcut taken for lack of a better one: if a project's own config changed since
+  * `ref`, the digest computed here will not equal what was actually pushed back then — but a wrong digest only ever misses the lookup, since the cache is
+  * content-addressed. It can never produce a false hit. Reconstructing the historical build model (re-exploding `bleep.yaml` as it stood at `ref`, were it to
+  * have changed) is not attempted, because the only thing it would buy is a few more true hits, never a safer one.
+  *
+  * A project's digest comes back `None` (rather than guessed at) when any of its source/resource/sourceGlobs directories currently holds real content that git
+  * has nothing tracked under at `ref` — generated/gitignored output, or a project created after `ref`. There is no way to know what such a directory held at a
+  * past commit without checking it out, and silently hashing the current filesystem under a historical label would produce a digest that corresponds to no
+  * build that ever actually ran. This is `Option`, not [[DigestError]]: an unresolvable historical digest is an expected, common outcome of asking about the
+  * past, not the rare TOCTOU race [[DigestError]] exists for.
+  */
+final class DigestsAt private[bleep] (build: model.Build, buildPaths: BuildPaths, ref: String, baseReplacements: model.Replacements) {
+
+  private val jvm: model.Jvm = build.jvm.getOrElse(
+    throw new BleepException.Text(
+      s"no `jvm:` in ${BuildLoader.BuildFileName}. Compilation output depends on which JDK compiles it, so a build which leaves that to whatever `java` is on PATH cannot be given a content digest. Pin the toolchain, for instance:\n  jvm:\n    name: graalvm-community:24.0.1"
+    )
+  )
+  private val jvmIndex: String = jvm.index.getOrElse(JvmChannel.gitHubIndexUrl)
+
+  private val projectCache = mutable.Map.empty[model.CrossProjectName, Option[ProjectDigest]]
+  private val generatorCache = mutable.Map.empty[SourcegenRef, Option[GeneratorDigest]]
+
+  /** `crossName`'s content digest as of `ref`, or `None` if it could not be determined — see the class doc comment. */
+  def project(crossName: model.CrossProjectName): Option[ProjectDigest] =
+    projectCache.getOrElseUpdate(crossName, computeProject(crossName))
+
+  /** One `sourcegen:` declaration's generator digest as of `ref`, or `None` if it could not be determined. */
+  def generator(ref: SourcegenRef): Option[GeneratorDigest] =
+    generatorCache.getOrElseUpdate(ref, computeGenerator(ref))
+
+  private def computeProject(crossName: model.CrossProjectName): Option[ProjectDigest] = {
+    val proj = build.explodedProjects(crossName)
+    val projectPaths = buildPaths.project(crossName, proj, build.crossPlatforms(crossName.name), baseReplacements)
+
+    val md = MessageDigest.getInstance("SHA-256")
+    md.update(build.$version.value.getBytes("UTF-8"))
+    md.update(jvm.name.getBytes("UTF-8"))
+    md.update(jvmIndex.getBytes("UTF-8"))
+
+    val configForDigest = proj.copy(publish = None, stamp = model.JsonSet.empty, `extends` = model.JsonSet.empty)
+    md.update(yaml.encodeShortened(configForDigest).getBytes("UTF-8"))
+
+    // Same exclusion as the live computation's source/resource steps: generated output is folded via its own generator digest below, never hashed directly —
+    // which is exactly what lets a project whose generated output isn't git-tracked (every one of them) still get a historical digest at all.
+    val ownContentResolvable =
+      Digests.hashDirectoriesAt(md, buildPaths.buildDir, ref, projectPaths.sourcesDirs.all(Usage.Input) -- projectPaths.sourcesDirs.generated.values) &&
+        Digests.hashDirectoriesAt(md, buildPaths.buildDir, ref, projectPaths.resourcesDirs.all(Usage.Input) -- projectPaths.resourcesDirs.generated.values)
+
+    if (!ownContentResolvable) None
+    else {
+      val sourcegenDigests: List[Option[GeneratorDigest]] = proj.sourcegen.values.toList.collect { case s: model.ScriptDef.Main =>
+        generator(SourcegenRef(crossName, s))
+      }
+
+      val depDigests = build.resolvedDependsOn.getOrElse(crossName, Set.empty).toList.sorted.map(project)
+      val indirectDigests = build.resolvedIndirectDependencies(crossName).toList.collect {
+        case dep if !Digests.isSourcegenReason(dep.reason) => project(dep.project)
+      }
+
+      if ((depDigests ++ indirectDigests ++ sourcegenDigests).exists(_.isEmpty)) None
+      else {
+        // Folded in the same order as the live computation's steps 5/6/7: sourcegen digests, then deps, then non-sourcegen indirect deps. MessageDigest is
+        // order-sensitive, so this isn't cosmetic — a different fold order here would make this disagree with the live computation on identical inputs,
+        // which defeats the one thing it exists to do (reproduce a digest a real push could have produced).
+        sourcegenDigests.foreach(d => md.update(d.get.hex.getBytes("UTF-8")))
+        (depDigests ++ indirectDigests).foreach(d => md.update(d.get.hex.getBytes("UTF-8")))
+        Some(ProjectDigest(Checksums.byteArrayToHexString(md.digest())))
+      }
+    }
+  }
+
+  /** Like [[Digests.computeGenerator]], but as of `ref` — see the class doc comment for why this can come back `None` rather than guessing. Unlike a project's
+    * own content (which is unavoidably untracked for anything actually generated), this only fails to resolve when the generator's own declared inputs —
+    * ordinary projects and `sourceGlobs`, almost always git-tracked — cannot be resolved as of `ref`.
+    */
+  private def computeGenerator(ref: SourcegenRef): Option[GeneratorDigest] = {
+    val SourcegenRef(crossName, script) = ref
+    val proj = build.explodedProjects(crossName)
+    val consumerPaths = buildPaths.project(crossName, proj, build.crossPlatforms(crossName.name), baseReplacements)
+
+    val md = MessageDigest.getInstance("SHA-256")
+    md.update(script.main.getBytes("UTF-8"))
+
+    val depDigests = (script.project :: script.inputs.values.toList.sorted).map(this.project)
+    if (depDigests.exists(_.isEmpty)) None
+    else {
+      depDigests.foreach(d => md.update(d.get.hex.getBytes("UTF-8")))
+      if (Digests.hashDirectoriesAt(md, buildPaths.buildDir, this.ref, ProjectInputs.declaredSourcegenInputs(script, consumerPaths).toSet))
+        Some(GeneratorDigest(Checksums.byteArrayToHexString(md.digest())))
+      else None
+    }
   }
 }
