@@ -33,7 +33,7 @@ object Stamps {
   /** Stamp values for one pass over the build — one BSP request, or one publish.
     *
     * Each value is computed at most once, lazily, and only if some project asks for it: a build stamping only `git-sha` never runs `git describe`, and one
-    * stamping neither digest never pays for [[ProjectDigest.computeAll]]. Compile tasks call [[write]] concurrently; Scala's lazy vals make each value's
+    * stamping neither digest never builds a [[Digests]] instance at all. Compile tasks call [[write]] concurrently; Scala's lazy vals make each value's
     * computation happen once.
     *
     * @param publishingAs
@@ -54,20 +54,28 @@ object Stamps {
           throw new BleepException.Cause(th, s"a project declares `stamp: [${StampKind.GitSha.value}]`, but $buildDir has no git commit to name")
       }
 
-    private lazy val projectDigests: Map[model.CrossProjectName, String] = ProjectDigest.computeAll(started.build, started.buildPaths, started.replacements)
+    private lazy val digests: Digests = Digests.of(started.build, started.buildPaths, started.replacements)
 
-    /** `crossName`'s content digest, computed once per pass for the whole build. Also what identifies a compiler built in the build — see
-      * [[bleep.analysis.OutputDeterminants]].
+    /** `crossName`'s content digest, computed once per pass for the whole build (memoized on [[Digests]] itself). Also what identifies a compiler built in the
+      * build — see [[bleep.analysis.OutputDeterminants]].
+      *
+      * A vanished file mid-digest-walk is a real failure here, not a case to swallow: the stamp this feeds is itself part of what gets published, so it fails
+      * the task by name rather than stamp a digest that cannot be trusted.
       */
-    def projectDigest(crossName: model.CrossProjectName): String = projectDigests(crossName)
+    def projectDigest(crossName: model.CrossProjectName): String =
+      digests.project(crossName) match {
+        case Right(digest)                        => digest.hex
+        case Left(DigestError.FileVanished(path)) =>
+          throw new BleepException.Text(s"${crossName.value}: cannot stamp its project digest, $path vanished while computing it")
+      }
 
     // Over every project's portable digest, never over anything path-dependent. `BspBuildData.BuildId` would have been free, but it hashes absolute paths (it is
     // a machine-local daemon cache key), so two machines building one commit would stamp different values and the jars would stop being reproducible.
     private lazy val buildDigest: String = {
       val md = MessageDigest.getInstance("SHA-256")
-      projectDigests.toList.sortBy(_._1).foreach { case (crossName, digest) =>
+      started.build.explodedProjects.keys.toList.sorted.foreach { crossName =>
         md.update(crossName.value.getBytes(StandardCharsets.UTF_8))
-        md.update(digest.getBytes(StandardCharsets.UTF_8))
+        md.update(projectDigest(crossName).getBytes(StandardCharsets.UTF_8))
       }
       Checksums.byteArrayToHexString(md.digest())
     }
@@ -80,7 +88,7 @@ object Stamps {
           val value = kind match {
             case StampKind.Dynver        => dynver
             case StampKind.GitSha        => gitSha
-            case StampKind.ProjectDigest => projectDigests(crossName)
+            case StampKind.ProjectDigest => projectDigest(crossName)
             case StampKind.BuildDigest   => buildDigest
           }
           s"${kind.value}=${encodeValue(crossName, kind, value)}\n"

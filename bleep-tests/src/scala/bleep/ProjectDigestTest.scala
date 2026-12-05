@@ -16,6 +16,21 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
   // in this file uses the same one — not that it be built from any particular `UserPaths`.
   private def replacementsFor(buildPaths: BuildPaths): model.Replacements = model.Replacements.paths(buildPaths.buildDir, UserPaths.fromAppDirs)
 
+  /** [[Digests.of]] for `build`, with this suite's standard replacements. */
+  private def digestsOf(build: model.Build, buildPaths: BuildPaths): Digests = Digests.of(build, buildPaths, replacementsFor(buildPaths))
+
+  /** [[Digests.at]] for `build` as of `ref`, with this suite's standard replacements. */
+  private def digestsAt(build: model.Build, buildPaths: BuildPaths, ref: String): DigestsAt = Digests.at(build, buildPaths, ref, replacementsFor(buildPaths))
+
+  /** `name`'s hex digest from `digests`, unwrapping the `Either` — every fixture in this file has a real `jvm:`, so the one anticipated failure mode
+    * ([[DigestError.FileVanished]]) never fires; if it ever does, that's the test's own bug, not something to paper over.
+    */
+  private def hex(digests: Digests, name: model.CrossProjectName): String =
+    digests.project(name).fold(e => fail(s"unexpected digest failure for ${name.value}: $e"), _.hex)
+
+  /** `name`'s hex digest from `digestsAt`, as of its ref, or `None` if unresolvable. */
+  private def hexAt(digestsAt: DigestsAt, name: model.CrossProjectName): Option[String] = digestsAt.project(name).map(_.hex)
+
   private def projectWithDeps(deps: String*): model.Project =
     model.Project.empty.copy(
       dependsOn = model.JsonSet(SortedSet.from(deps.map(d => model.ProjectRef(model.ProjectName(d)))))
@@ -65,7 +80,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> model.Project.empty)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digest = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digest = hex(digestsOf(build, buildPaths), cpn("a"))
 
       // This value must remain stable across platforms and versions.
       // If it changes, remote cache entries become invalid.
@@ -84,7 +99,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> p)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digest = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digest = hex(digestsOf(build, buildPaths), cpn("a"))
       info(s"project-with-dep digest: $digest")
       digest shouldBe "5f65e20cccda0e0d1fd1dd7a34e600edf5aaf4788a8d2d0b44ef01b5bb64f74a"
     } finally deleteRecursively(workspace)
@@ -96,10 +111,10 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> model.Project.empty)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digests1 = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
-      val digests2 = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
+      val digests1 = digestsOf(build, buildPaths)
+      val digests2 = digestsOf(build, buildPaths)
 
-      digests1(cpn("a")) shouldBe digests2(cpn("a"))
+      hex(digests1, cpn("a")) shouldBe hex(digests2, cpn("a"))
     } finally deleteRecursively(workspace)
   }
 
@@ -116,8 +131,8 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build2 = makeBuild("a" -> p2)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digest1 = ProjectDigest.computeAll(build1, buildPaths, replacementsFor(buildPaths))(cpn("a"))
-      val digest2 = ProjectDigest.computeAll(build2, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digest1 = hex(digestsOf(build1, buildPaths), cpn("a"))
+      val digest2 = hex(digestsOf(build2, buildPaths), cpn("a"))
 
       digest1 should not be digest2
     } finally deleteRecursively(workspace)
@@ -132,9 +147,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val viaRenamedTemplate = settled.copy(`extends` = model.JsonSet(model.TemplateId("template-renamed")))
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digests = List(settled, viaTemplate, viaRenamedTemplate).map(p =>
-        ProjectDigest.computeAll(makeBuild("a" -> p), buildPaths, replacementsFor(buildPaths))(cpn("a"))
-      )
+      val digests = List(settled, viaTemplate, viaRenamedTemplate).map(p => hex(digestsOf(makeBuild("a" -> p), buildPaths), cpn("a")))
       digests.distinct should have size 1
     } finally deleteRecursively(workspace)
   }
@@ -162,8 +175,8 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build2 = makeBuild("a" -> p2)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digest1 = ProjectDigest.computeAll(build1, buildPaths, replacementsFor(buildPaths))(cpn("a"))
-      val digest2 = ProjectDigest.computeAll(build2, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digest1 = hex(digestsOf(build1, buildPaths), cpn("a"))
+      val digest2 = hex(digestsOf(build2, buildPaths), cpn("a"))
 
       digest1 shouldBe digest2
     } finally deleteRecursively(workspace)
@@ -184,8 +197,8 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build2 = makeBuild("lib" -> lib2, "app" -> app)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val appDigest1 = ProjectDigest.computeAll(build1, buildPaths, replacementsFor(buildPaths))(cpn("app"))
-      val appDigest2 = ProjectDigest.computeAll(build2, buildPaths, replacementsFor(buildPaths))(cpn("app"))
+      val appDigest1 = hex(digestsOf(build1, buildPaths), cpn("app"))
+      val appDigest2 = hex(digestsOf(build2, buildPaths), cpn("app"))
 
       appDigest1 should not be appDigest2
     } finally deleteRecursively(workspace)
@@ -205,12 +218,12 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> p)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digest1 = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digest1 = hex(digestsOf(build, buildPaths), cpn("a"))
 
       // Change source file
       Files.writeString(srcDir.resolve("Foo.scala"), "object Foo { val x = 1 }")
 
-      val digest2 = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digest2 = hex(digestsOf(build, buildPaths), cpn("a"))
 
       digest1 should not be digest2
     } finally deleteRecursively(workspace)
@@ -240,14 +253,14 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
       // Digest with uncommitted files (uses filesystem hashing)
-      val digestBefore = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digestBefore = hex(digestsOf(build, buildPaths), cpn("a"))
 
       // Commit everything
       scala.sys.process.Process(List("git", "add", "."), workspace.toFile).!!
       scala.sys.process.Process(List("git", "commit", "-m", "init"), workspace.toFile).!!
 
       // Digest with committed files (uses git ls-tree hashing)
-      val digestAfter = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digestAfter = hex(digestsOf(build, buildPaths), cpn("a"))
 
       info(s"before commit (filesystem): $digestBefore")
       info(s"after commit (git ls-tree): $digestAfter")
@@ -256,7 +269,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
   }
 
   test("golden: nested source paths produce stable cross-OS digest") {
-    // Regression for the Windows path-separator bug: ProjectDigest used to feed OS-native
+    // Regression for the Windows path-separator bug: the digest used to feed OS-native
     // separators into the SHA-256 (`\` on Windows, `/` elsewhere). With nested source
     // files the buggy version produced different digests across OSes; the fixed version
     // produces the value asserted below regardless of platform.
@@ -276,7 +289,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> p)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digest = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digest = hex(digestsOf(build, buildPaths), cpn("a"))
       info(s"nested-paths digest: $digest")
       digest shouldBe "0e468fae76ec8911f251c149e65bf9c02772cd3bb3c48765b2e7e6c9f2e1edf3"
     } finally deleteRecursively(workspace)
@@ -292,8 +305,8 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build21 = makeBuildWith(Some(model.Jvm("temurin:21", None)), model.JsonList.empty, projects)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digest17 = ProjectDigest.computeAll(build17, buildPaths, replacementsFor(buildPaths))(cpn("a"))
-      val digest21 = ProjectDigest.computeAll(build21, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digest17 = hex(digestsOf(build17, buildPaths), cpn("a"))
+      val digest21 = hex(digestsOf(build21, buildPaths), cpn("a"))
 
       digest17 should not be digest21
     } finally deleteRecursively(workspace)
@@ -309,9 +322,9 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val otherIndex = makeBuildWith(Some(model.Jvm("temurin:17", Some("https://corp.example.com/jvm-index.json"))), model.JsonList.empty, projects)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digestDefault = ProjectDigest.computeAll(defaultIndex, buildPaths, replacementsFor(buildPaths))(cpn("a"))
-      val digestExplicitDefault = ProjectDigest.computeAll(explicitDefaultIndex, buildPaths, replacementsFor(buildPaths))(cpn("a"))
-      val digestOther = ProjectDigest.computeAll(otherIndex, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digestDefault = hex(digestsOf(defaultIndex, buildPaths), cpn("a"))
+      val digestExplicitDefault = hex(digestsOf(explicitDefaultIndex, buildPaths), cpn("a"))
+      val digestOther = hex(digestsOf(otherIndex, buildPaths), cpn("a"))
 
       // Spelling out the index coursier would have used anyway describes the same toolchain
       digestExplicitDefault shouldBe digestDefault
@@ -326,7 +339,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuildWith(None, model.JsonList.empty, Seq("a" -> model.Project.empty))
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val th = the[BleepException] thrownBy ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
+      val th = the[BleepException] thrownBy Digests.of(build, buildPaths, replacementsFor(buildPaths))
       th.getMessage should include("jvm:")
     } finally deleteRecursively(workspace)
   }
@@ -334,7 +347,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
   test("resolvers do not affect digest") {
     // Deliberate: a coordinate resolves to the same bytes from any repository, and a missing artifact fails resolution
     // hard rather than compiling something else. Hashing resolvers would invalidate the whole build whenever someone
-    // adds a repository for one dependency. See the ProjectDigest scaladoc before changing this.
+    // adds a repository for one dependency. See the Digests scaladoc before changing this.
     val workspace = createTempWorkspace()
     try {
       val projects = Seq("a" -> model.Project.empty)
@@ -346,8 +359,8 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       )
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digestWithout = ProjectDigest.computeAll(noResolvers, buildPaths, replacementsFor(buildPaths))(cpn("a"))
-      val digestWith = ProjectDigest.computeAll(withResolvers, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digestWithout = hex(digestsOf(noResolvers, buildPaths), cpn("a"))
+      val digestWith = hex(digestsOf(withResolvers, buildPaths), cpn("a"))
 
       digestWith shouldBe digestWithout
     } finally deleteRecursively(workspace)
@@ -366,11 +379,11 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> p)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digest1 = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digest1 = hex(digestsOf(build, buildPaths), cpn("a"))
 
       Files.writeString(resDir.resolve("app.conf"), "key=value2")
 
-      val digest2 = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val digest2 = hex(digestsOf(build, buildPaths), cpn("a"))
 
       digest1 should not be digest2
     } finally deleteRecursively(workspace)
@@ -390,7 +403,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
 
   // Names git considers unusual enough to quote in `--porcelain` / `ls-tree` output unless `-z` is passed.
   // A space alone is enough; the non-ASCII one additionally gets octal-escaped ("caf\303\251.txt").
-  private val quotedNames = List("with space.scala", "caf\u00e9.scala")
+  private val quotedNames = List("with space.scala", "café.scala")
 
   test("uncommitted changes to files git quotes still move the digest") {
     // Regression: `git status --porcelain` without `-z` returns these paths quoted and octal-escaped.
@@ -411,10 +424,10 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
         val build = makeBuild("a" -> p)
         val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-        val committed = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+        val committed = hex(digestsOf(build, buildPaths), cpn("a"))
 
         Files.writeString(srcDir.resolve(name), "object Foo { val x = 1 }")
-        val modified = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+        val modified = hex(digestsOf(build, buildPaths), cpn("a"))
 
         withClue(s"digest did not move when '$name' was modified: ") {
           modified should not be committed
@@ -444,11 +457,11 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       // Make the directory dirty via an ordinary, non-ignored change, and plant ignored content alongside it.
       Files.writeString(srcDir.resolve("Foo.scala"), "object Foo { val x = 1 }")
       Files.writeString(srcDir.resolve("ignored.scala"), "object ShouldNeverBeHashed")
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val before = hex(digestsOf(build, buildPaths), cpn("a"))
 
       // Changing ONLY the ignored file's content must leave the digest alone.
       Files.writeString(srcDir.resolve("ignored.scala"), "object StillShouldNeverBeHashed")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val after = hex(digestsOf(build, buildPaths), cpn("a"))
 
       after shouldBe before
     } finally deleteRecursively(workspace)
@@ -481,10 +494,10 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
 
       // Dirty `srcDir` via an ordinary change, same as the test above, so the filesystem fallback actually runs.
       Files.writeString(srcDir.resolve("Foo.scala"), "object Foo { val x = 1 }")
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val before = hex(digestsOf(build, buildPaths), cpn("a"))
 
       Files.writeString(nestedWorktree.resolve("SomeFileInTheOtherWorktree.scala"), "object SomethingCompletelyDifferentNow")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val after = hex(digestsOf(build, buildPaths), cpn("a"))
 
       after shouldBe before
     } finally deleteRecursively(workspace)
@@ -508,9 +521,9 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> p)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val before = hex(digestsOf(build, buildPaths), cpn("a"))
       Files.writeString(nestedWorktree.resolve("SomeFileInTheOtherWorktree.scala"), "object SomethingCompletelyDifferentNow")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val after = hex(digestsOf(build, buildPaths), cpn("a"))
 
       after shouldBe before
     } finally deleteRecursively(workspace)
@@ -525,7 +538,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       gitInit(workspace)
       val srcDir = workspace.resolve("a/src/scala")
       Files.createDirectories(srcDir)
-      Files.writeString(srcDir.resolve("caf\u00e9.scala"), "object Cafe")
+      Files.writeString(srcDir.resolve("café.scala"), "object Cafe")
       gitCommitAll(workspace)
 
       val p = model.Project.empty.copy(sources = model.JsonSet(SortedSet(RelPath.force("src/scala"))))
@@ -534,7 +547,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
 
       def withQuotePath(value: String): String = {
         scala.sys.process.Process(List("git", "config", "core.quotePath", value), workspace.toFile).!!.discard()
-        ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+        hex(digestsOf(build, buildPaths), cpn("a"))
       }
 
       withQuotePath("false") shouldBe withQuotePath("true")
@@ -560,16 +573,20 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> p, "b" -> p)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
+      // Forced immediately — `Digests` computes each project lazily on first `.project()` call, so a `before` snapshot not actually read before the
+      // mutation below would observe the mutated tree instead, same as reading a lazy val too late.
+      val before = digestsOf(build, buildPaths)
+      val beforeA = hex(before, cpn("a"))
+      val beforeB = hex(before, cpn("b"))
 
       // Staged, so git reports it as a rename rather than as a deletion plus an untracked file.
       scala.sys.process.Process(List("git", "mv", "a/src/scala/Foo.scala", "b/src/scala/Foo.scala"), workspace.toFile).!!.discard()
 
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
+      val after = digestsOf(build, buildPaths)
 
       // `a` lost a file: only correct if the rename's *source* field was parsed.
-      withClue("source of the rename: ")(after(cpn("a")) should not be before(cpn("a")))
-      withClue("destination of the rename: ")(after(cpn("b")) should not be before(cpn("b")))
+      withClue("source of the rename: ")(hex(after, cpn("a")) should not be beforeA)
+      withClue("destination of the rename: ")(hex(after, cpn("b")) should not be beforeB)
     } finally deleteRecursively(workspace)
   }
 
@@ -619,10 +636,10 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       assert(!ProjectInputs.all(p, projectPaths).contains(apDir), "AP output is not an input to watch or invalidate on")
 
       writeIn(apDir, "FooMapperImpl.java", "@Generated(date = \"2026-09-21T10:00:00\") class FooMapperImpl {}")
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val before = hex(digestsOf(build, buildPaths), cpn("a"))
 
       writeIn(apDir, "FooMapperImpl.java", "@Generated(date = \"2026-09-21T10:00:01\") class FooMapperImpl {}")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val after = hex(digestsOf(build, buildPaths), cpn("a"))
 
       after shouldBe before
     } finally deleteRecursively(workspace)
@@ -640,11 +657,11 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
 
       writeIn(kspBase / "kotlin", "Generated.kt", "object Generated { val n = 1 }")
       writeIn(kspBase / "resources", "META-INF/generated.txt", "one")
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val before = hex(digestsOf(build, buildPaths), cpn("a"))
 
       writeIn(kspBase / "kotlin", "Generated.kt", "object Generated { val n = 2 }")
       writeIn(kspBase / "resources", "META-INF/generated.txt", "two")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val after = hex(digestsOf(build, buildPaths), cpn("a"))
 
       after shouldBe before
     } finally deleteRecursively(workspace)
@@ -652,12 +669,12 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
 
   test("sourcegen output is not hashed directly: only its declared inputs are, via its own generator digest") {
     // Unlike AP/KSP output (not an input at all, above), a sourcegen's output IS an input to the digest — but folded via its own generator digest
-    // (`ProjectDigest.computeGeneratorDigest`: the script project's digest, each declared `inputs` project's digest, and `sourceGlobs` content), never by
-    // hashing the output bytes directly. That equivalence is deliberate, not an approximation: a generator is required to be a deterministic function of
-    // exactly those inputs for any of this digest's existing invalidation to be sound at all (today's digest already trusts the Scala/Java compiler the
-    // same way). It's also what lets a project's digest be computed without the generator ever having run — see `bleep remote-cache`. So rewriting the
-    // output directly, with nothing about its declared inputs changing, must leave the digest alone — the opposite of what hashing the raw bytes would
-    // have done, and exactly why `sourceGlobs`/the script project's own sources moving the digest (covered in SourcegenInputsTest) is still true.
+    // (`Digests.generator`: the script project's digest, each declared `inputs` project's digest, and `sourceGlobs` content), never by hashing the output
+    // bytes directly. That equivalence is deliberate, not an approximation: a generator is required to be a deterministic function of exactly those inputs
+    // for any of this digest's existing invalidation to be sound at all (today's digest already trusts the Scala/Java compiler the same way). It's also
+    // what lets a project's digest be computed without the generator ever having run — see `bleep remote-cache`. So rewriting the output directly, with
+    // nothing about its declared inputs changing, must leave the digest alone — the opposite of what hashing the raw bytes would have done, and exactly
+    // why `sourceGlobs`/the script project's own sources moving the digest (covered in SourcegenInputsTest) is still true.
     val workspace = createTempWorkspace()
     try {
       val gen: model.ScriptDef = model.ScriptDef.Main(cpn("scripts"), "my.Gen", model.JsonSet.empty, model.JsonSet.empty, None)
@@ -667,10 +684,10 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val genDir = buildPaths.generatedSourcesDir(cpn("a"), gen.folderName)
 
       writeIn(genDir, "Version.java", "class Version { static String V = \"1.0.0\"; }")
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val before = hex(digestsOf(build, buildPaths), cpn("a"))
 
       writeIn(genDir, "Version.java", "class Version { static String V = \"1.0.1\"; }")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val after = hex(digestsOf(build, buildPaths), cpn("a"))
 
       after shouldBe before
     } finally deleteRecursively(workspace)
@@ -691,10 +708,10 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
         .getOrElse(fail("a declared stamps but has no stamps directory"))
 
       writeIn(stampsRoot, StampFile.resourcePath(cpn("a")), "dynver=1.0.0+1-aaaaaaa\n")
-      val before = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val before = hex(digestsOf(build, buildPaths), cpn("a"))
 
       writeIn(stampsRoot, StampFile.resourcePath(cpn("a")), "dynver=1.0.0+2-bbbbbbb\n")
-      val after = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a"))
+      val after = hex(digestsOf(build, buildPaths), cpn("a"))
 
       after shouldBe before
     } finally deleteRecursively(workspace)
@@ -704,7 +721,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
   private def currentCommit(workspace: Path): String =
     scala.sys.process.Process(List("git", "rev-parse", "HEAD"), workspace.toFile).!!.trim
 
-  test("computeAllAt a ref that is HEAD, with a clean tree, agrees with computeAll") {
+  test("Digests.at a ref that is HEAD, with a clean tree, agrees with Digests.of") {
     val workspace = Files.createTempDirectory("bleep-digest-at-head-")
     try {
       gitInit(workspace)
@@ -717,14 +734,14 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> p)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val atHead = ProjectDigest.computeAllAt(build, buildPaths, currentCommit(workspace), replacementsFor(buildPaths))
-      val current = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
+      val atHead = digestsAt(build, buildPaths, currentCommit(workspace))
+      val current = digestsOf(build, buildPaths)
 
-      atHead(cpn("a")) shouldBe current(cpn("a"))
+      hexAt(atHead, cpn("a")) shouldBe Some(hex(current, cpn("a")))
     } finally deleteRecursively(workspace)
   }
 
-  test("computeAllAt an ancestor commit reproduces the digest that commit actually had, even after a transitive dep moved on") {
+  test("Digests.at an ancestor commit reproduces the digest that commit actually had, even after a transitive dep moved on") {
     // The whole point of --unsafe-seed-ref: `app` never touches its own source, but depends on `lib`. Once `lib`'s source
     // changes, `app`'s CURRENT digest moves too (dependency propagation), so an exact-digest pull misses for both. The
     // digest computed as of the ancestor commit must match what that commit's digest genuinely was, for both projects,
@@ -743,25 +760,28 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("lib" -> lib, "app" -> app)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val digestsAtCommit1 = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
+      // Forced immediately, before `lib` moves forward below — see the identical note in "a rename marks both ends dirty".
+      val digestsAtCommit1 = digestsOf(build, buildPaths)
+      val libAtCommit1 = hex(digestsAtCommit1, cpn("lib"))
+      val appAtCommit1 = hex(digestsAtCommit1, cpn("app"))
 
       // Move lib forward. `app`'s own files never change.
       Files.writeString(libSrc.resolve("Lib.scala"), "object Lib { val v = 2 }")
       gitCommitAll(workspace)
 
-      val digestsNow = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
+      val digestsNow = digestsOf(build, buildPaths)
       // Sanity: both moved (the existing "transitive dep changes propagate" test covers this for `app`; repeated here
       // because the rest of this test depends on it actually being true).
-      digestsNow(cpn("lib")) should not be digestsAtCommit1(cpn("lib"))
-      digestsNow(cpn("app")) should not be digestsAtCommit1(cpn("app"))
+      hex(digestsNow, cpn("lib")) should not be libAtCommit1
+      hex(digestsNow, cpn("app")) should not be appAtCommit1
 
-      val digestsAsOfCommit1 = ProjectDigest.computeAllAt(build, buildPaths, commit1, replacementsFor(buildPaths))
-      digestsAsOfCommit1(cpn("lib")) shouldBe digestsAtCommit1(cpn("lib"))
-      digestsAsOfCommit1(cpn("app")) shouldBe digestsAtCommit1(cpn("app"))
+      val digestsAsOfCommit1 = digestsAt(build, buildPaths, commit1)
+      hexAt(digestsAsOfCommit1, cpn("lib")) shouldBe Some(libAtCommit1)
+      hexAt(digestsAsOfCommit1, cpn("app")) shouldBe Some(appAtCommit1)
     } finally deleteRecursively(workspace)
   }
 
-  test("computeAllAt omits a project whose source dir holds untracked content, rather than guessing at its historical bytes") {
+  test("Digests.at omits a project whose source dir holds untracked content, rather than guessing at its historical bytes") {
     // sourcegen output is exactly this: real content on disk right now that git never saw at any past commit. Silently
     // hashing it under a historical ref's label would produce a digest matching no build that ever ran.
     val workspace = Files.createTempDirectory("bleep-digest-untracked-")
@@ -779,15 +799,15 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> p)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val atCommit1 = ProjectDigest.computeAllAt(build, buildPaths, commit1, replacementsFor(buildPaths))
-      atCommit1.get(cpn("a")) shouldBe None
+      val atCommit1 = digestsAt(build, buildPaths, commit1)
+      atCommit1.project(cpn("a")) shouldBe None
 
       // The ordinary, current-tree computation still sees it via the filesystem fallback.
-      ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths)).get(cpn("a")) should not be None
+      digestsOf(build, buildPaths).project(cpn("a")).isRight shouldBe true
     } finally deleteRecursively(workspace)
   }
 
-  test("computeAllAt omits a project whose source dir did not exist yet at that commit") {
+  test("Digests.at omits a project whose source dir did not exist yet at that commit") {
     val workspace = Files.createTempDirectory("bleep-digest-new-project-")
     try {
       gitInit(workspace)
@@ -807,14 +827,14 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> projA, "b" -> projB)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val atCommit1 = ProjectDigest.computeAllAt(build, buildPaths, commit1, replacementsFor(buildPaths))
-      atCommit1.get(cpn("a")) should not be None
-      atCommit1.get(cpn("b")) shouldBe None
+      val atCommit1 = digestsAt(build, buildPaths, commit1)
+      atCommit1.project(cpn("a")) should not be None
+      atCommit1.project(cpn("b")) shouldBe None
     } finally deleteRecursively(workspace)
   }
 
-  test("computeAllAt resolves a sourcegen-bearing project even though its generated output is untracked — the bug --unsafe-seed-ref was named to fix") {
-    // Before generated output was folded via its own generator digest instead of being hashed directly (see computeGeneratorDigest), this came back `None`
+  test("Digests.at resolves a sourcegen-bearing project even though its generated output is untracked — the bug --unsafe-seed-ref was named to fix") {
+    // Before generated output was folded via its own generator digest instead of being hashed directly (see Digests.generator), this came back `None`
     // for exactly the same reason as the untracked-content test above — generated-sources is never git-tracked. That refusal cascaded to every project
     // downstream of a sourcegen dependency, which is what made --unsafe-seed-ref useless on any build that had one at all. It no longer needs to, because
     // resolving the generator's digest never requires reading the generated directory's content, only the generator's own declared inputs (here: none
@@ -846,22 +866,22 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val genDir = buildPaths.generatedSourcesDir(cpn("a"), gen.folderName)
       writeIn(genDir, "Generated.scala", "object Generated")
 
-      val atCommit1 = ProjectDigest.computeAllAt(build, buildPaths, commit1, replacementsFor(buildPaths))
-      atCommit1.get(cpn("a")) should not be None
+      val atCommit1 = digestsAt(build, buildPaths, commit1)
+      atCommit1.project(cpn("a")) should not be None
 
-      // The working tree is still exactly commit1, so this isn't just "resolvable" — it must equal what computeAll produces right now, directly pinning
-      // computeAllAt's whole documented job (reproduce a digest a real push could have produced). This caught a real bug: computeAll folds a project's
-      // sourcegen-declaration digests BEFORE its transitive/indirect deps, but computeAllAt folded them AFTER — same information, different
+      // The working tree is still exactly commit1, so this isn't just "resolvable" — it must equal what Digests.of produces right now, directly pinning
+      // Digests.at's whole documented job (reproduce a digest a real push could have produced). This caught a real bug: the live computation folds a
+      // project's sourcegen-declaration digests BEFORE its transitive/indirect deps, but the historical one folded them AFTER — same information, different
       // MessageDigest.update order, so the two disagreed on every sourcegen-bearing project despite both being "correct" in isolation.
-      ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a")) shouldBe atCommit1(cpn("a"))
+      Some(hex(digestsOf(build, buildPaths), cpn("a"))) shouldBe hexAt(atCommit1, cpn("a"))
 
       // Move the repo on — the unrelated file changes, `a`'s and `scripts`' own content doesn't — then check that `atCommit1`'s digest for `a` still
-      // matches a direct computeAll at commit1 (the sibling ancestor-commit test above already pins that property for ordinary projects; this just
+      // matches a direct Digests.of at commit1 (the sibling ancestor-commit test above already pins that property for ordinary projects; this just
       // confirms the refusal is gone for a sourcegen-bearing one too).
       Files.writeString(workspace.resolve("unrelated.txt"), "v2")
       gitCommitAll(workspace)
-      val atCommit1Again = ProjectDigest.computeAllAt(build, buildPaths, commit1, replacementsFor(buildPaths))
-      atCommit1Again(cpn("a")) shouldBe atCommit1(cpn("a"))
+      val atCommit1Again = digestsAt(build, buildPaths, commit1)
+      hexAt(atCommit1Again, cpn("a")) shouldBe hexAt(atCommit1, cpn("a"))
     } finally deleteRecursively(workspace)
   }
 
@@ -877,7 +897,7 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       .!!
       .discard()
 
-  test("computeAllAt resolves a project sourcing from inside a git submodule, at the commit the superproject actually pinned") {
+  test("Digests.at resolves a project sourcing from inside a git submodule, at the commit the superproject actually pinned") {
     // `git ls-tree` never descends into a submodule's content from the superproject — not even with `-r` — so a project's source directory several levels
     // inside one (typical: nobody sources directly from a submodule's own root) looked exactly like untracked content to the refusal above, for reasons
     // that have nothing to do with sourcegen. Real-world case: bleep's own `liberated/zinc`, `liberated/librarymanagement`, etc.
@@ -902,11 +922,11 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       val build = makeBuild("a" -> p)
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
 
-      val atCommit1 = ProjectDigest.computeAllAt(build, buildPaths, commit1, replacementsFor(buildPaths))
-      atCommit1.get(cpn("a")) should not be None
-      // Same correctness bar as the sourcegen test above: not just "resolvable", but equal to what computeAll produces right now, since the working tree
+      val atCommit1 = digestsAt(build, buildPaths, commit1)
+      atCommit1.project(cpn("a")) should not be None
+      // Same correctness bar as the sourcegen test above: not just "resolvable", but equal to what Digests.of produces right now, since the working tree
       // is still exactly commit1.
-      ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))(cpn("a")) shouldBe atCommit1(cpn("a"))
+      Some(hex(digestsOf(build, buildPaths), cpn("a"))) shouldBe hexAt(atCommit1, cpn("a"))
 
       // Move the submodule forward (a real commit inside it, then re-point the superproject's gitlink at it) and re-pin it in the superproject.
       // `git submodule add` leaves the submodule on a detached HEAD, so `fetch` + `checkout <sha>` rather than `pull` (which needs a tracking branch).
@@ -919,19 +939,19 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
       gitCommitAll(workspace)
       val commit2 = currentCommit(workspace)
 
-      val digestsNow = ProjectDigest.computeAll(build, buildPaths, replacementsFor(buildPaths))
-      digestsNow(cpn("a")) should not be atCommit1(cpn("a"))
+      val digestsNow = digestsOf(build, buildPaths)
+      hex(digestsNow, cpn("a")) should not be hexAt(atCommit1, cpn("a")).getOrElse(fail("expected a digest at commit1"))
 
-      // The real test of historical fidelity, not just "doesn't refuse": computeAllAt at commit1, asked for again from a workspace that has since moved
+      // The real test of historical fidelity, not just "doesn't refuse": Digests.at commit1, asked for again from a workspace that has since moved
       // on, must reproduce commit1's own bytes — the submodule's content as it was BEFORE the bump — not whatever the submodule happens to be checked out
       // to right now (commit2's content, which is what's actually sitting on disk at this point in the test).
-      val atCommit1Again = ProjectDigest.computeAllAt(build, buildPaths, commit1, replacementsFor(buildPaths))
-      atCommit1Again(cpn("a")) shouldBe atCommit1(cpn("a"))
-      atCommit1Again(cpn("a")) should not be digestsNow(cpn("a"))
+      val atCommit1Again = digestsAt(build, buildPaths, commit1)
+      hexAt(atCommit1Again, cpn("a")) shouldBe hexAt(atCommit1, cpn("a"))
+      hexAt(atCommit1Again, cpn("a")) should not be Some(hex(digestsNow, cpn("a")))
 
-      // And computeAllAt at the NEW commit must agree with the NEW computeAll, the same property one more time at the other end.
-      val atCommit2 = ProjectDigest.computeAllAt(build, buildPaths, commit2, replacementsFor(buildPaths))
-      atCommit2(cpn("a")) shouldBe digestsNow(cpn("a"))
+      // And Digests.at the NEW commit must agree with the NEW Digests.of, the same property one more time at the other end.
+      val atCommit2 = digestsAt(build, buildPaths, commit2)
+      hexAt(atCommit2, cpn("a")) shouldBe Some(hex(digestsNow, cpn("a")))
     } finally {
       deleteRecursively(workspace)
       deleteRecursively(submoduleSrc)
@@ -944,12 +964,14 @@ class ProjectDigestTest extends AnyFunSuite with Matchers {
     val workspace = createTempWorkspace()
     try {
       val buildPaths = BuildPaths(workspace, BuildLoader.inDirectory(workspace), model.BuildVariant.Normal)
-      val plain = ProjectDigest.computeAll(makeBuild("a" -> model.Project.empty), buildPaths, replacementsFor(buildPaths))(cpn("a"))
-      val stamped = ProjectDigest.computeAll(
-        makeBuild("a" -> model.Project.empty.copy(stamp = model.JsonSet(model.StampKind.Dynver, model.StampKind.ProjectDigest))),
-        buildPaths,
-        replacementsFor(buildPaths)
-      )(cpn("a"))
+      val plain = hex(digestsOf(makeBuild("a" -> model.Project.empty), buildPaths), cpn("a"))
+      val stamped = hex(
+        digestsOf(
+          makeBuild("a" -> model.Project.empty.copy(stamp = model.JsonSet(model.StampKind.Dynver, model.StampKind.ProjectDigest))),
+          buildPaths
+        ),
+        cpn("a")
+      )
 
       stamped shouldBe plain
     } finally deleteRecursively(workspace)

@@ -25,11 +25,11 @@ import scala.jdk.StreamConverters.*
   * ==Sourcegen output has its own cache, pulled/pushed before anything above==
   *
   * A project's `generated-sources`/`generated-resources` directories are never archived as part of the project's own entry (see [[bleep.StateSharing]]'s doc
-  * comment for why they structurally can't be) and, since [[ProjectDigest]] folds a generator's output via its own content- addressed
-  * [[ProjectDigest.computeSourcegenDigests]] instead of hashing that output directly, computing a project's digest no longer requires the generator to have
-  * actually run first. `Pull`/`Push` use that to populate or publish generator output through a second, parallel cache keyed on [[sourcegenCacheKey]], before
-  * touching any project's own classes — so a project with a sourcegen dependency can be served by the cache, and the (possibly slow) generator never has to run
-  * locally at all, as long as its declared inputs are unchanged.
+  * comment for why they structurally can't be) and, since [[Digests]] folds a generator's output via its own content-addressed [[Digests.generator]] instead of
+  * hashing that output directly, computing a project's digest no longer requires the generator to have actually run first. `Pull`/`Push` use that to populate
+  * or publish generator output through a second, parallel cache keyed on [[sourcegenCacheKey]], before touching any project's own classes — so a project with a
+  * sourcegen dependency can be served by the cache, and the (possibly slow) generator never has to run locally at all, as long as its declared inputs are
+  * unchanged.
   */
 object RemoteCache {
 
@@ -95,21 +95,19 @@ object RemoteCache {
           val (client, prefix) = storeFor(started, config, started.replacements)
           val buildDir = started.buildPaths.buildDir
 
-          val currentDigests = ProjectDigest.computeAll(started.build, started.buildPaths, started.replacements)
-          val projectsToPull = withoutUnsupported(started, if (projects.nonEmpty) projects.toSet else currentDigests.keySet)
+          val digests = Digests.of(started.build, started.buildPaths, started.replacements)
+          val allProjectNames = started.build.explodedProjects.keySet
+          val projectsToPull = withoutUnsupported(started, if (projects.nonEmpty) projects.toSet else allProjectNames)
 
-          // Populate sourcegen output first — see the class doc comment. Computing `currentDigests` above never needed the generator to have run (that's
+          // Populate sourcegen output first — see the class doc comment. Computing a project's digest never needed the generator to have run (that's
           // the whole point of folding its output via a digest rather than hashing it directly), but the compile that follows this `pull` still does, so
           // this is the one place that can save it from having to.
           val (sourcegenHit, sourcegenAlready, sourcegenMissed) =
-            pullSourcegenOutputs(started, client, prefix, projectsToPull, currentDigests)
+            pullSourcegenOutputs(started, client, prefix, projectsToPull, digests)
 
           // Resolved once, up front, so every project's seed digest (if any) is known before the parallel pull loop starts — never computed lazily per miss.
           val seedCommit: Option[String] = unsafeSeedRef.map(ref => internal.gitOutput.mergeBase(buildDir, ref, "HEAD"))
-          val seedDigests = seedCommit match {
-            case Some(commit) => ProjectDigest.computeAllAt(started.build, started.buildPaths, commit, started.replacements)
-            case None         => scala.collection.immutable.SortedMap.empty[model.CrossProjectName, String]
-          }
+          val seedDigestsAt: Option[DigestsAt] = seedCommit.map(commit => Digests.at(started.build, started.buildPaths, commit, started.replacements))
 
           val outcomes = new java.util.concurrent.ConcurrentLinkedQueue[(model.CrossProjectName, PullOutcome)]()
 
@@ -117,63 +115,70 @@ object RemoteCache {
           val futures = new java.util.ArrayList[JFuture[?]]()
 
           projectsToPull.toList.sorted.foreach { crossName =>
-            currentDigests.get(crossName) match {
-              case None =>
-                started.logger.warn(s"Project ${crossName.value} not in build, skipping")
-              case Some(currentDigest) =>
-                futures.add(executor.submit((() => {
-                  val projectPaths =
-                    started.buildPaths
-                      .project(crossName, started.build.explodedProjects(crossName), started.build.crossPlatforms(crossName.name), started.replacements)
+            if (!allProjectNames.contains(crossName)) {
+              started.logger.warn(s"Project ${crossName.value} not in build, skipping")
+            } else {
+              futures.add(executor.submit((() => {
+                val projectPaths =
+                  started.buildPaths
+                    .project(crossName, started.build.explodedProjects(crossName), started.build.crossPlatforms(crossName.name), started.replacements)
 
-                  // `Files.list` holds an open directory stream until it is closed; one leaked descriptor per project adds up on a large build.
-                  def alreadyCompiled: Boolean =
-                    Files.isDirectory(projectPaths.classes) &&
-                      scala.util.Using.resource(Files.list(projectPaths.classes))(_.findAny().isPresent)
+                // `Files.list` holds an open directory stream until it is closed; one leaked descriptor per project adds up on a large build.
+                def alreadyCompiled: Boolean =
+                  Files.isDirectory(projectPaths.classes) &&
+                    scala.util.Using.resource(Files.list(projectPaths.classes))(_.findAny().isPresent)
 
-                  def recordAndLog(outcome: PullOutcome, message: String, level: String): Unit = {
-                    outcomes.add(crossName -> outcome): Unit
-                    if (level == "info") started.logger.info(message) else started.logger.debug(message)
-                  }
+                def recordAndLog(outcome: PullOutcome, message: String, level: String): Unit = {
+                  outcomes.add(crossName -> outcome): Unit
+                  if (level == "info") started.logger.info(message) else started.logger.debug(message)
+                }
 
-                  val currentKey = cacheKey(prefix, crossName, currentDigest)
+                // A vanished file mid-digest-walk fails the whole pull rather than silently skipping this project: its cache key would otherwise be
+                // unknowable, and guessing wrong here risks serving classes under the wrong digest.
+                val currentDigest = digests.project(crossName) match {
+                  case Right(d)                             => d.hex
+                  case Left(DigestError.FileVanished(path)) =>
+                    throw new BleepException.Text(s"${crossName.value}: file vanished while computing its digest for remote-cache pull: $path")
+                }
 
-                  if (alreadyCompiled) {
-                    recordAndLog(PullOutcome.AlreadyCompiled, s"${crossName.value}: already compiled, skipping", "debug")
-                  } else if (client.headObject(currentKey)) {
-                    val archive = client.getObject(currentKey)
-                    TarGz.unpack(archive, projectPaths.targetDir)
-                    regenerateManifest(started, crossName, projectPaths)
-                    recordAndLog(PullOutcome.HitCurrent(archive.length), s"${crossName.value}: pulled from cache (${archive.length / 1024}KB)", "info")
-                  } else {
-                    (seedCommit, seedDigests.get(crossName)) match {
-                      case (None, _) =>
-                        recordAndLog(PullOutcome.MissNoSeedRequested, s"${crossName.value}: not in cache", "debug")
-                      case (Some(_), None) =>
+                val currentKey = cacheKey(prefix, crossName, currentDigest)
+
+                if (alreadyCompiled) {
+                  recordAndLog(PullOutcome.AlreadyCompiled, s"${crossName.value}: already compiled, skipping", "debug")
+                } else if (client.headObject(currentKey)) {
+                  val archive = client.getObject(currentKey)
+                  TarGz.unpack(archive, projectPaths.targetDir)
+                  regenerateManifest(started, crossName, projectPaths)
+                  recordAndLog(PullOutcome.HitCurrent(archive.length), s"${crossName.value}: pulled from cache (${archive.length / 1024}KB)", "info")
+                } else {
+                  (seedCommit, seedDigestsAt.flatMap(_.project(crossName))) match {
+                    case (None, _) =>
+                      recordAndLog(PullOutcome.MissNoSeedRequested, s"${crossName.value}: not in cache", "debug")
+                    case (Some(_), None) =>
+                      recordAndLog(
+                        PullOutcome.MissSeedDigestUnavailable,
+                        s"${crossName.value}: not in cache (no comparable digest at ${unsafeSeedRef.getOrElse("")})",
+                        "debug"
+                      )
+                    case (Some(_), Some(seedDigest)) if seedDigest.hex == currentDigest =>
+                      recordAndLog(PullOutcome.MissSameDigestAsSeed, s"${crossName.value}: not in cache", "debug")
+                    case (Some(commit), Some(seedDigest)) =>
+                      val seedKey = cacheKey(prefix, crossName, seedDigest.hex)
+                      if (client.headObject(seedKey)) {
+                        val archive = client.getObject(seedKey)
+                        TarGz.unpack(archive, projectPaths.targetDir)
+                        writeUnsafeSeedMarker(projectPaths, commit, seedDigest.hex)
                         recordAndLog(
-                          PullOutcome.MissSeedDigestUnavailable,
-                          s"${crossName.value}: not in cache (no comparable digest at ${unsafeSeedRef.getOrElse("")})",
-                          "debug"
+                          PullOutcome.HitSeed(archive.length, commit, seedDigest.hex),
+                          s"${crossName.value}: missed current digest, pulled unsafe seed from $commit (${archive.length / 1024}KB) — incremental compile will run",
+                          "info"
                         )
-                      case (Some(_), Some(seedDigest)) if seedDigest == currentDigest =>
-                        recordAndLog(PullOutcome.MissSameDigestAsSeed, s"${crossName.value}: not in cache", "debug")
-                      case (Some(commit), Some(seedDigest)) =>
-                        val seedKey = cacheKey(prefix, crossName, seedDigest)
-                        if (client.headObject(seedKey)) {
-                          val archive = client.getObject(seedKey)
-                          TarGz.unpack(archive, projectPaths.targetDir)
-                          writeUnsafeSeedMarker(projectPaths, commit, seedDigest)
-                          recordAndLog(
-                            PullOutcome.HitSeed(archive.length, commit, seedDigest),
-                            s"${crossName.value}: missed current digest, pulled unsafe seed from $commit (${archive.length / 1024}KB) — incremental compile will run",
-                            "info"
-                          )
-                        } else {
-                          recordAndLog(PullOutcome.MissSeedAlsoMissed, s"${crossName.value}: not in cache (also missed seed from $commit)", "debug")
-                        }
-                    }
+                      } else {
+                        recordAndLog(PullOutcome.MissSeedAlsoMissed, s"${crossName.value}: not in cache (also missed seed from $commit)", "debug")
+                      }
                   }
-                }): Runnable))
+                }
+              }): Runnable))
             }
           }
 
@@ -216,8 +221,9 @@ object RemoteCache {
         case Some(config) =>
           val (client, prefix) = storeFor(started, config, started.replacements)
 
-          val digests = ProjectDigest.computeAll(started.build, started.buildPaths, started.replacements)
-          val projectsToPush = withoutUnsupported(started, if (projects.nonEmpty) projects.toSet else digests.keySet)
+          val digests = Digests.of(started.build, started.buildPaths, started.replacements)
+          val allProjectNames = started.build.explodedProjects.keySet
+          val projectsToPush = withoutUnsupported(started, if (projects.nonEmpty) projects.toSet else allProjectNames)
 
           // Push sourcegen output first, same reasoning as [[Pull]] pulling it first — no unsafe-seed gate applies here: there is no incremental-trust
           // spectrum for raw generated files, only a generator digest that either matches what's on disk or doesn't.
@@ -233,47 +239,52 @@ object RemoteCache {
           val futures = new java.util.ArrayList[JFuture[?]]()
 
           projectsToPush.toList.sorted.foreach { crossName =>
-            digests.get(crossName) match {
-              case None =>
-                started.logger.warn(s"Project ${crossName.value} not in build, skipping")
-              case Some(digest) =>
-                futures.add(executor.submit((() => {
-                  val key = cacheKey(prefix, crossName, digest)
-                  val projectPaths =
-                    started.buildPaths
-                      .project(crossName, started.build.explodedProjects(crossName), started.build.crossPlatforms(crossName.name), started.replacements)
+            if (!allProjectNames.contains(crossName)) {
+              started.logger.warn(s"Project ${crossName.value} not in build, skipping")
+            } else {
+              futures.add(executor.submit((() => {
+                // A vanished file mid-digest-walk fails the whole push rather than silently skipping this project — same reasoning as [[Pull]].
+                val digest = digests.project(crossName) match {
+                  case Right(d)                             => d.hex
+                  case Left(DigestError.FileVanished(path)) =>
+                    throw new BleepException.Text(s"${crossName.value}: file vanished while computing its digest for remote-cache push: $path")
+                }
+                val key = cacheKey(prefix, crossName, digest)
+                val projectPaths =
+                  started.buildPaths
+                    .project(crossName, started.build.explodedProjects(crossName), started.build.crossPlatforms(crossName.name), started.replacements)
 
-                  // Closed, for the same reason as in [[Pull]].
-                  def notCompiledYet: Boolean =
-                    !Files.isDirectory(projectPaths.classes) ||
-                      !scala.util.Using.resource(Files.list(projectPaths.classes))(_.findAny().isPresent)
+                // Closed, for the same reason as in [[Pull]].
+                def notCompiledYet: Boolean =
+                  !Files.isDirectory(projectPaths.classes) ||
+                    !scala.util.Using.resource(Files.list(projectPaths.classes))(_.findAny().isPresent)
 
-                  if (notCompiledYet) {
-                    notCompiled.incrementAndGet()
-                    started.logger.debug(s"${crossName.value}: not compiled, skipping")
-                  } else if (!force && client.headObject(key)) {
-                    skipped.incrementAndGet()
-                    started.logger.debug(s"${crossName.value}: already in cache")
-                  } else {
-                    val absolutePaths = checkPortability(projectPaths.targetDir)
-                    val unsafeSeed = if (allowUnsafeSeeded) None else readUnsafeSeedMarker(projectPaths)
-                    (absolutePaths, unsafeSeed) match {
-                      case (head :: _, _) =>
-                        errors.add(
-                          s"${crossName.value}: analysis contains ${absolutePaths.size} absolute path(s), e.g. '$head'. Kill BSP servers and recompile."
-                        ): Unit
-                      case (Nil, Some(marker)) =>
-                        errors.add(
-                          s"${crossName.value}: compiled from an unsafe seed, never verified against its own current inputs (${marker.linesIterator.mkString(", ")}). Pass --allow-unsafe-seeded to push anyway."
-                        ): Unit
-                      case (Nil, None) =>
-                        val archive = TarGz.pack(projectPaths.targetDir, packFilter(projectPaths.targetDir))
-                        client.putObject(key, archive)
-                        pushed.incrementAndGet()
-                        started.logger.info(s"${crossName.value}: pushed to cache (${archive.length / 1024}KB)")
-                    }
+                if (notCompiledYet) {
+                  notCompiled.incrementAndGet()
+                  started.logger.debug(s"${crossName.value}: not compiled, skipping")
+                } else if (!force && client.headObject(key)) {
+                  skipped.incrementAndGet()
+                  started.logger.debug(s"${crossName.value}: already in cache")
+                } else {
+                  val absolutePaths = checkPortability(projectPaths.targetDir)
+                  val unsafeSeed = if (allowUnsafeSeeded) None else readUnsafeSeedMarker(projectPaths)
+                  (absolutePaths, unsafeSeed) match {
+                    case (head :: _, _) =>
+                      errors.add(
+                        s"${crossName.value}: analysis contains ${absolutePaths.size} absolute path(s), e.g. '$head'. Kill BSP servers and recompile."
+                      ): Unit
+                    case (Nil, Some(marker)) =>
+                      errors.add(
+                        s"${crossName.value}: compiled from an unsafe seed, never verified against its own current inputs (${marker.linesIterator.mkString(", ")}). Pass --allow-unsafe-seeded to push anyway."
+                      ): Unit
+                    case (Nil, None) =>
+                      val archive = TarGz.pack(projectPaths.targetDir, packFilter(projectPaths.targetDir))
+                      client.putObject(key, archive)
+                      pushed.incrementAndGet()
+                      started.logger.info(s"${crossName.value}: pushed to cache (${archive.length / 1024}KB)")
                   }
-                }): Runnable))
+                }
+              }): Runnable))
             }
           }
 
@@ -360,6 +371,27 @@ object RemoteCache {
   private def hasAnyFile(dir: Path): Boolean =
     Files.isDirectory(dir) && scala.util.Using.resource(Files.list(dir))(_.findAny().isPresent)
 
+  /** Every `(consumer, declaration)` pair among `consumers`, paired with its current generator digest — shared by [[pullSourcegenOutputs]] and
+    * [[pushSourcegenOutputs]]. A vanished file mid-digest-walk fails loudly rather than silently dropping the declaration from the cache sweep: a generator
+    * digest this can't resolve is a generator digest [[cacheKey]]/[[sourcegenCacheKey]] can't be computed from either.
+    */
+  private def sourcegenDigestEntries(
+      started: Started,
+      consumers: Set[model.CrossProjectName],
+      digests: Digests
+  ): List[((model.CrossProjectName, model.ScriptDef.Main), String)] =
+    started.build.explodedProjects.toList.flatMap { case (consumer, project) =>
+      if (!consumers.contains(consumer)) Nil
+      else
+        project.sourcegen.values.toList.collect { case s: model.ScriptDef.Main => s }.map { script =>
+          digests.generator(SourcegenRef(consumer, script)) match {
+            case Right(g)                             => (consumer, script) -> g.hex
+            case Left(DigestError.FileVanished(path)) =>
+              throw new BleepException.Text(s"${consumer.value}: file vanished while computing the sourcegen digest for ${script.main}: $path")
+          }
+        }
+    }
+
   /** Populate every sourcegen declaration's `generated-sources`/`generated-resources` output from the cache, for every project in `consumers` that declares
     * one. Run before any project's own classes are pulled, so a subsequent compile never has to run a (possibly slow) generator locally just to produce output
     * the cache already has.
@@ -372,14 +404,9 @@ object RemoteCache {
       client: CacheStore,
       prefix: String,
       consumers: Set[model.CrossProjectName],
-      currentDigests: model.CrossProjectName => String
+      digests: Digests
   ): (Int, Int, Int) = {
-    val entries = ProjectDigest
-      .computeSourcegenDigests(started.build, started.buildPaths, currentDigests, started.replacements)
-      .filter { case ((consumer, _), _) =>
-        consumers.contains(consumer)
-      }
-      .toList
+    val entries = sourcegenDigestEntries(started, consumers, digests)
 
     val hit = new AtomicInteger(0)
     val already = new AtomicInteger(0)
@@ -426,14 +453,9 @@ object RemoteCache {
       prefix: String,
       force: Boolean,
       consumers: Set[model.CrossProjectName],
-      digests: model.CrossProjectName => String
+      digests: Digests
   ): (Int, Int, Int) = {
-    val entries = ProjectDigest
-      .computeSourcegenDigests(started.build, started.buildPaths, digests, started.replacements)
-      .filter { case ((consumer, _), _) =>
-        consumers.contains(consumer)
-      }
-      .toList
+    val entries = sourcegenDigestEntries(started, consumers, digests)
 
     val pushed = new AtomicInteger(0)
     val skipped = new AtomicInteger(0)
