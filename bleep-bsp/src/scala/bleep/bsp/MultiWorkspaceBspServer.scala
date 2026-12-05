@@ -4879,7 +4879,26 @@ class MultiWorkspaceBspServer(
           val (cat, name) = taskCatName(task)
           val protocolEvent: Option[BleepBspProtocol.Event] = task match {
             case _: TaskDag.CompileTask | _: TaskDag.PostCompileTask =>
-              logger.withContext("task", task.id.value).withContext("durationMs", durationMs).info("Compile finished")
+              // Every outcome used to log "Compile finished" here, unconditionally — including a lock
+              // timeout, which reaches this point as a TaskResult.Error (see TaskDag.errorResult) and
+              // used to be reported as if the compile had simply succeeded. Name what actually happened,
+              // and (via the error/reason text, which for a lock timeout is ProjectLock.LockTimeoutException's
+              // own message) who's actually holding the lock.
+              val taskLog = logger.withContext("task", task.id.value).withContext("durationMs", durationMs)
+              result match {
+                case TaskDag.TaskResult.Success =>
+                  taskLog.info("Compile finished")
+                case TaskDag.TaskResult.Failure(error, _) =>
+                  taskLog.withContext("error", error).info("Compile failed")
+                case TaskDag.TaskResult.Error(error, _) =>
+                  taskLog.withContext("error", error).warn("Compile errored")
+                case TaskDag.TaskResult.Skipped(failedDependency) =>
+                  taskLog.withContext("failedDependency", failedDependency.id.value).info("Compile skipped")
+                case TaskDag.TaskResult.Killed(reason) =>
+                  taskLog.withContext("reason", reason.toString).info("Compile killed")
+                case _: TaskDag.TaskResult.TimedOut =>
+                  taskLog.warn("Compile timed out")
+              }
               projectBuiltEvent(task, result, durationMs, timestamp, compilerDurations, compileDiagnostics)
             case lt: TaskDag.LinkTask =>
               // Success and Failure are conveyed by the LinkFinished event the task body emits; the
