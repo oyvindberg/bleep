@@ -11,6 +11,7 @@ import bleep.analysis.{
   ProgressListener,
   ProjectCompileCancelled,
   ProjectCompileFailure,
+  ProjectCompileState,
   ProjectCompileSuccess,
   ProjectCompiler,
   ProjectLanguage,
@@ -2064,7 +2065,8 @@ class MultiWorkspaceBspServer(
             compileDiagnostics,
             diagnosticTracker,
             recorder,
-            Stamps.pass(started, publishingAs = None)
+            Stamps.pass(started, publishingAs = None),
+            Digests.of(started.build, started.buildPaths, started.replacements)
           )
         val sourcegenHandler = makeSourcegenHandler(started, params.originId, regardless = if (sourcegenOnly) projectsToCompile else Set.empty)
 
@@ -2655,7 +2657,8 @@ class MultiWorkspaceBspServer(
               compileDiagnostics,
               diagnosticTracker,
               recorder,
-              Stamps.pass(started, publishingAs = None)
+              Stamps.pass(started, publishingAs = None),
+              Digests.of(started.build, started.buildPaths, started.replacements)
             )
           val sourcegenHandler = makeSourcegenHandler(started, params.originId, regardless = Set.empty)
 
@@ -3223,7 +3226,8 @@ class MultiWorkspaceBspServer(
       compileDiagnostics: java.util.concurrent.ConcurrentHashMap[CrossProjectName, List[BleepBspProtocol.Diagnostic]],
       diagnosticTracker: BspDiagnosticTracker,
       recorder: TranscriptRecorder,
-      stamps: Stamps.Pass
+      stamps: Stamps.Pass,
+      digests: Digests
   ): (TaskDag.CompileTask, Deferred[IO, KillReason]) => IO[TaskDag.TaskResult] = {
     val compileOnly: (TaskDag.CompileTask, Deferred[IO, KillReason]) => IO[TaskDag.TaskResult] = (compileTask, taskKillSignal) => {
       val projectName = compileTask.project.value
@@ -3295,7 +3299,19 @@ class MultiWorkspaceBspServer(
                 // which is not the quantity anything wants to know.
                 val compileStartTime = System.currentTimeMillis()
                 IO(BspMetrics.recordCompileStart(projectName, wsStr)) >>
-                  compileProject(started, compileTask.project, originId, token, depAnalyses, apFlags, stamps, compileDiagnostics, diagnosticTracker, recorder)
+                  compileProject(
+                    started,
+                    compileTask.project,
+                    originId,
+                    token,
+                    depAnalyses,
+                    apFlags,
+                    stamps,
+                    digests,
+                    compileDiagnostics,
+                    diagnosticTracker,
+                    recorder
+                  )
                     .guaranteeCase {
                       case cats.effect.Outcome.Succeeded(resultIO) =>
                         resultIO.flatMap { result =>
@@ -3338,6 +3354,7 @@ class MultiWorkspaceBspServer(
       dependencyAnalyses: Map[Path, Path],
       additionalJavaOptions: List[String],
       stamps: Stamps.Pass,
+      digests: Digests,
       compileDiagnostics: java.util.concurrent.ConcurrentHashMap[CrossProjectName, List[BleepBspProtocol.Diagnostic]],
       diagnosticTracker: BspDiagnosticTracker,
       recorder: TranscriptRecorder
@@ -3553,8 +3570,24 @@ class MultiWorkspaceBspServer(
       .map {
         case _ if cancellation.isCancelled =>
           TaskDag.TaskResult.Killed(KillReason.UserRequest)
-        case _: ProjectCompileSuccess =>
+        case s: ProjectCompileSuccess =>
           compileDiagnostics.put(project, reported.asScala.toList): Unit
+          // `s.analysisFile.exists(Files.exists)`, not merely `.isDefined`: a Zinc-backed project with zero source files returns `Some(analysisFile)`
+          // without ever calling `saveAnalysis` (nothing to compile), and Kotlin's own success carries `None` (D7 — no analysis.zip equivalent yet). Only
+          // an analysis.zip that actually landed on disk is a real compile finishing, which is the one thing `.zinc/compiled-from` should ever record.
+          if (s.analysisFile.exists(f => Files.exists(f)))
+            ProjectCompileState.write(
+              started.projectPaths(project).targetDir,
+              digests.project(project) match {
+                case Right(digest)                        => ProjectCompileState.CompiledFrom.Verified(digest)
+                case Left(DigestError.FileVanished(path)) =>
+                  // Best-effort metadata, not the compile's own result: a vanished file while recording what this compile was verified against doesn't
+                  // undo the compile that already succeeded. `Unrecorded` is the honest answer when the digest that would have gone in here couldn't be
+                  // computed, not a silently swallowed error — it's a real, named case of CompiledFrom.
+                  started.logger.warn(s"${project.value}: not recording .zinc/compiled-from — $path vanished while computing its digest")
+                  ProjectCompileState.CompiledFrom.Unrecorded
+              }
+            )
           TaskDag.TaskResult.Success
         case f: ProjectCompileFailure =>
           val errors = f.errors.map(toDiagnostic)
