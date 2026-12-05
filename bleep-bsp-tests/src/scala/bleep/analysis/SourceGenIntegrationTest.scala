@@ -34,6 +34,7 @@ class SourceGenIntegrationTest extends AnyFunSuite with Matchers with PlatformTe
     val result = SourceGenRunner
       .runScripts(
         started = null, // Not used when scripts is empty
+        digests = null, // Not used when scripts is empty
         scripts = Map.empty,
         compileProjects = _ => IO.pure(true),
         killSignal = killSignal,
