@@ -1823,7 +1823,11 @@ class MultiWorkspaceBspServer(
       started: Started,
       originId: Option[String],
       /** Consumers to regenerate even when up to date: the targets of a [[BleepBspProtocol.SourcegenOnlyArgument]] request, none for a compile or test. */
-      regardless: Set[CrossProjectName]
+      regardless: Set[CrossProjectName],
+      /** The SAME [[Digests]] instance the compile handler for this request uses — shared so the one memoized `git status`-equivalent walk (and every project
+        * digest it computes along the way) is computed once per request, not once per handler.
+        */
+      digests: Digests
   ): (TaskDag.SourcegenTask, Deferred[IO, KillReason]) => IO[TaskDag.TaskResult] = {
     val _ = originId
     val listener = new SourceGenRunner.SourceGenListener {
@@ -1857,7 +1861,7 @@ class MultiWorkspaceBspServer(
               .foldLeft(IO.pure(Option.empty[String])) { case (acc, (script, forProjects)) =>
                 acc.flatMap {
                   case failed @ Some(_) => IO.pure(failed)
-                  case None             => SourceGenRunner.runOne(started, script, forProjects, regardless, killSignal, listener)
+                  case None             => SourceGenRunner.runOne(started, digests, script, forProjects, regardless, killSignal, listener)
                 }
               }
               .map {
@@ -2056,6 +2060,9 @@ class MultiWorkspaceBspServer(
         // Per-build map populated by the compile handler and read by the event consumer — see `projectBuiltEvent`.
         val compileDiagnostics = new java.util.concurrent.ConcurrentHashMap[CrossProjectName, List[BleepBspProtocol.Diagnostic]]()
 
+        // One Digests instance for this whole request, shared by the compile and sourcegen handlers — see the class doc on Digests for why reusing it
+        // matters (one memoized `git status`-equivalent walk, not one per handler).
+        val requestDigests = Digests.of(started.build, started.buildPaths, started.replacements)
         val compileHandler =
           makeCompileHandler(
             started,
@@ -2066,9 +2073,10 @@ class MultiWorkspaceBspServer(
             diagnosticTracker,
             recorder,
             Stamps.pass(started, publishingAs = None),
-            Digests.of(started.build, started.buildPaths, started.replacements)
+            requestDigests
           )
-        val sourcegenHandler = makeSourcegenHandler(started, params.originId, regardless = if (sourcegenOnly) projectsToCompile else Set.empty)
+        val sourcegenHandler =
+          makeSourcegenHandler(started, params.originId, regardless = if (sourcegenOnly) projectsToCompile else Set.empty, requestDigests)
 
         // Create link handler
         val linkHandler: (TaskDag.LinkTask, Deferred[IO, KillReason]) => IO[(TaskDag.TaskResult, TaskDag.LinkResult)] = { (linkTask, taskKillSignal) =>
@@ -2648,6 +2656,7 @@ class MultiWorkspaceBspServer(
             // Per-test-run map populated by the compile handler and read by the event consumer — see `projectBuiltEvent`.
             val compileDiagnostics = new java.util.concurrent.ConcurrentHashMap[CrossProjectName, List[BleepBspProtocol.Diagnostic]]()
 
+          val requestDigests = Digests.of(started.build, started.buildPaths, started.replacements)
           val compileHandler =
             makeCompileHandler(
               started,
@@ -2658,9 +2667,9 @@ class MultiWorkspaceBspServer(
               diagnosticTracker,
               recorder,
               Stamps.pass(started, publishingAs = None),
-              Digests.of(started.build, started.buildPaths, started.replacements)
+              requestDigests
             )
-          val sourcegenHandler = makeSourcegenHandler(started, params.originId, regardless = Set.empty)
+          val sourcegenHandler = makeSourcegenHandler(started, params.originId, regardless = Set.empty, requestDigests)
 
           val includeTagsSet = testOptions.includeTags.toSet
           val excludeTagsSet = testOptions.excludeTags.toSet

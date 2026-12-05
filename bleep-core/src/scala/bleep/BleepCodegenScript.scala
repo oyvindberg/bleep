@@ -19,13 +19,21 @@ abstract class BleepCodegenScript(val scriptName: String) {
 
     bootstrap.forScript(scriptName, preOpts.toLoggingOpts, rewrites) { (started, commands) =>
       val dotBleepDir = started.buildPaths.dotBleepDir
+      // A unique component, not just this process's pid: pids get reused by the OS, and two forks of the SAME script (racing across two daemons, or this
+      // daemon and a concurrent `bleep sourcegen` CLI invocation) can be live at once with no process-level way to tell them apart. Before this, both forks'
+      // temp dirs collided on `.../generated-sources-tmp/<project>/<ThisClassName>` with no component naming the run at all: fork A's `finally` block below
+      // deletes its temp dir on ITS OWN completion, including while fork B (sharing the same path) is still mid-write or about to read it to sync into the
+      // real directory — fork B's `readDirFiles(tempDir)` then sees an empty map, and `syncDir`'s `DeleteUnknowns.Yes` deletes every real file it finds,
+      // having been told the fork produced nothing. This is finding 9's most concrete failure mode. A per-invocation UUID makes that collision impossible:
+      // every fork, however many are concurrently live, owns a temp dir no other fork will ever touch.
+      val runId = java.util.UUID.randomUUID().toString
 
       // Compute real and temp targets for each project
       val realAndTempTargets = codegenOpts.projectNames.map { projectName =>
         val realSources = started.buildPaths.generatedSourcesDir(projectName, ThisClassName)
         val realResources = started.buildPaths.generatedResourcesDir(projectName, ThisClassName)
-        val tempSources = dotBleepDir / "generated-sources-tmp" / projectName.value / ThisClassName
-        val tempResources = dotBleepDir / "generated-resources-tmp" / projectName.value / ThisClassName
+        val tempSources = dotBleepDir / "generated-sources-tmp" / runId / projectName.value / ThisClassName
+        val tempResources = dotBleepDir / "generated-resources-tmp" / runId / projectName.value / ThisClassName
         (projectName, realSources, realResources, tempSources, tempResources)
       }
 
@@ -37,14 +45,13 @@ abstract class BleepCodegenScript(val scriptName: String) {
       try {
         run(started, commands, tempTargets, restArgs2)
 
-        // Sync temp -> real for each target, preserving timestamps of unchanged files
+        // Sync temp -> real for each target, preserving timestamps of unchanged files. No stamp file written here any more (finding 6): staleness is
+        // decided by content digest (see SourcegenState/Digests.generator), recorded by the daemon outside these directories entirely, never by anything
+        // living inside generated-sources/generated-resources. A `.sourcegen-stamp` file left over from an older bleep version is harmless and ignored —
+        // it is simply never read.
         realAndTempTargets.foreach { case (_, realSources, realResources, tempSources, tempResources) =>
           syncDir(tempSources, realSources)
           syncDir(tempResources, realResources)
-
-          // Write stamp file so staleness detection sees a fresh timestamp
-          Files.createDirectories(realSources)
-          Files.writeString(realSources.resolve(".sourcegen-stamp"), "")
         }
       } finally
         // Clean up temp dirs
