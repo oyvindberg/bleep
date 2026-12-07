@@ -1355,9 +1355,39 @@ object ZincBridge {
     Inputs.of(compilers, options, setup, previousResult)
   }
 
+  /** Whether `file` opens as a GZIP stream at all — the header check `java.util.zip.GZIPInputStream`'s constructor itself performs, done through a stream we
+    * hold a reference to ourselves so we can always close it.
+    *
+    * Why this exists: zinc's `ConsistentFileAnalysisStore.unsafeGet()` opens its `FileInputStream` inline — `new GZIPInputStream(new FileInputStream(file))` —
+    * so if the GZIP constructor throws (a non-GZIP file: wrong magic bytes, truncated to nothing, or otherwise not even a valid GZIP header), the
+    * `FileInputStream` it was given is never closed: nothing in that expression still has a reference to it once the outer constructor fails, so it is left for
+    * the GC's finalizer/Cleaner to eventually reclaim, on no guaranteed schedule. On Unix, deleting an open file descriptor is always allowed, so this leak is
+    * invisible; on Windows it holds an OS-level lock, so anything touching that same file before the GC gets around to it — `bleep clean`,
+    * copy-state/remote-cache overwriting it, or (concretely) this test's own cleanup — fails with "The process cannot access the file because it is being used
+    * by another process". A corrupt (non-GZIP-header) `analysis.zip` is exactly the condition [[loadPreviousResult]]'s recovery path exists for, so this check
+    * runs first, with a stream *we* opened and can always close, and short-circuits straight to that recovery without ever calling into the leaky path for this
+    * specific case. A gzip-header-valid-but-corrupt-payload file (truncated mid-stream, flipped bits past the header) is not covered here — zinc's own
+    * `Using.gzipInputStream` already closes correctly once construction succeeds, so that case was never actually leaking.
+    */
+  private def isReadableGzip(file: Path): Boolean = {
+    val raw = new java.io.FileInputStream(file.toFile)
+    try {
+      val gzip = new java.util.zip.GZIPInputStream(raw)
+      gzip.close()
+      true
+    } catch {
+      case _: IOException =>
+        raw.close()
+        false
+    }
+  }
+
   private def loadPreviousResult(analysisFile: Path): PreviousResult = {
     debug(s"[ZincBridge] Looking for analysis at: $analysisFile, exists=${Files.exists(analysisFile)}")
-    if (Files.exists(analysisFile)) {
+    if (Files.exists(analysisFile) && !isReadableGzip(analysisFile)) {
+      debug(s"[ZincBridge] Analysis file is not a readable GZIP stream at all — treating as corrupt without calling into the store")
+      PreviousResult.of(Optional.empty(), Optional.empty())
+    } else if (Files.exists(analysisFile)) {
       try {
         val store = analysisStore(analysisFile, analysisFile)
         val contents = store.get()
