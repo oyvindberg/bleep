@@ -1,5 +1,6 @@
 package bleep.analysis
 
+import bleep.ProjectLock
 import bleep.bsp.protocol.KillReason
 import cats.effect.IO
 import java.io.{File, IOException}
@@ -1668,16 +1669,18 @@ private class EcjCompiler(
         // user cancelled mid-compile.
         setDaemon(true)
         override def run(): Unit =
-          try
-            successRef.set(compileMethod.invoke(ecjMain, args.toArray).asInstanceOf[java.lang.Boolean])
+          try successRef.set(compileMethod.invoke(ecjMain, args.toArray).asInstanceOf[java.lang.Boolean])
           catch {
             case _: InterruptedException                                                                         => ()
             case e: java.lang.reflect.InvocationTargetException if e.getCause.isInstanceOf[InterruptedException] => ()
             case e: Throwable                                                                                    => exceptionRef.set(e)
-          } finally
+          } finally {
             // Always deregister, whether the thread completed normally or was abandoned and
-            // later self-terminated.
+            // later self-terminated. ProjectLock.deregisterAbandonedWriter is a no-op for the (overwhelmingly common) case this thread was never
+            // registered there at all — see that method's own doc comment on why it's unconditional here rather than gated on "was this abandoned".
             ZincBridge.abandonedEcjThreads.remove(this): Unit
+            ProjectLock.deregisterAbandonedWriter(outputDir, this)
+          }
       }
 
       // IMPORTANT: Do NOT call compileThread.interrupt(). Java NIO spec says
@@ -1716,6 +1719,10 @@ private class EcjCompiler(
           // from this thread's stack, so nothing outlives the thread. What we cannot do is
           // hurry it along — see the no-interrupt rule above.
           ZincBridge.abandonedEcjThreads.add(compileThread): Unit
+          // This cancelled request's own ProjectLock releases as soon as this call unwinds (see below), but compileThread keeps writing into outputDir
+          // on its own. Registering it here makes the NEXT acquirer of this project's lock wait for it instead of racing it — see
+          // ProjectLock.registerAbandonedWriter's doc comment.
+          ProjectLock.registerAbandonedWriter(outputDir, compileThread)
           System.err.println(
             s"[ZincBridge] WARNING: ECJ thread '$threadName' did not exit within 30s after cancellation (now ${ZincBridge.abandonedEcjThreads.size} abandoned threads)"
           )
