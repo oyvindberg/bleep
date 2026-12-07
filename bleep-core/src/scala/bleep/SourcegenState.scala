@@ -109,9 +109,12 @@ object SourcegenState {
       }
   }
 
-  /** Daemon only (D6): record that `ref`'s output now reflects `digest`, and whether it held any files at the moment this was written. Callers must pass the
-    * independently-observed [[outputPresent]] value — never speculatively, and never from the forked script itself, which is exactly the component whose
-    * version might disagree with the daemon's about where that output belongs.
+  /** The daemon's own process, or another command run from the same `bleep` binary (D6) — never the forked sourcegen script itself, which is exactly the
+    * component whose version might disagree about where that output belongs. Records that `ref`'s output now reflects `digest`, and whether it held any files
+    * at the moment this was written. Callers must pass the independently-observed [[outputPresent]] value (or an equivalent directory check against the SAME
+    * paths the write that produced the output actually used) — never speculatively. [[bleep.bsp.SourceGenRunner]] calls this after a real generator run;
+    * [[bleep.commands.RemoteCache.pullSourcegenOutputs]] calls this after unpacking a cache hit, so the pulled output doesn't read as [[NoRecord]] and force an
+    * unnecessary rerun on the very next compile.
     */
   def record(buildPaths: BuildPaths, ref: SourcegenRef, digest: GeneratorDigest, hadOutput: Boolean): Unit = {
     val f = recordFile(buildPaths, ref)

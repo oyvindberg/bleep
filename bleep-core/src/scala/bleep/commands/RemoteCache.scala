@@ -504,6 +504,15 @@ object RemoteCache {
           if (client.headObject(key)) {
             val archive = client.getObject(key)
             TarGz.unpack(archive, started.buildPaths.crossProjectDir(consumer))
+            // Record the pulled output against the digest it was keyed on — without this, SourcegenState.read sees NoRecord next request (the record
+            // lives outside the archive, see its own doc comment on why) and the first real compile after this pull reruns the generator once, safely
+            // but needlessly, purely to re-establish a record this pull already has every fact needed to write itself.
+            SourcegenState.record(
+              started.buildPaths,
+              SourcegenRef(consumer, script),
+              GeneratorDigest(digest),
+              hadOutput = hasAnyFile(sourcesDir) || hasAnyFile(resourcesDir)
+            )
             hit.incrementAndGet(): Unit
             started.logger.info(s"${consumer.value}: pulled sourcegen output for ${script.main} from cache (${archive.length / 1024}KB)")
           } else {
