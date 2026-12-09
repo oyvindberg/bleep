@@ -66,9 +66,38 @@ object ProjectLock {
   /** Exception when lock acquisition times out. Names the project and, when a holder sidecar is on disk, the actual holder (pid, operation, how long ago it
     * started) — see [[LockFiles.readHolder]]. Before this, a timeout named only the project and the timeout duration, which made a stuck lock impossible to
     * diagnose server-side: nothing said who or what was holding it.
+    *
+    * `abandonedWriterStillRunning` names the other case a timeout can mean: no cross-process `FileLock` contention at all (no holder sidecar), but an abandoned
+    * writer thread registered via [[registerAbandonedWriter]] for this exact `outputDir` is still alive — see that method's doc comment.
     */
-  class LockTimeoutException(subject: String, timeout: scala.concurrent.duration.FiniteDuration, holder: Option[LockFiles.Holder])
-      extends Exception(LockFiles.timeoutMessage(subject, timeout, holder))
+  class LockTimeoutException(
+      subject: String,
+      timeout: scala.concurrent.duration.FiniteDuration,
+      holder: Option[LockFiles.Holder],
+      abandonedWriterStillRunning: Boolean
+  ) extends Exception(LockFiles.timeoutMessage(subject, timeout, holder, abandonedWriterStillRunning))
+
+  /** Register a thread that is still writing into `outputDir` after this JVM gave up waiting for it to stop on its own — [[ZincBridge.runEcj]]'s
+    * abandoned-ECJ-thread case is the one caller today: ECJ cannot be interrupted (see that method's own doc comment on why), so a cancelled compile whose ECJ
+    * thread doesn't exit within its own grace period returns control to its caller — and releases this project's lock — while that thread keeps running and
+    * keeps writing `.class` files into `outputDir` on its own, entirely outside the lock that is supposed to protect it.
+    *
+    * Without this registration, the NEXT acquirer of this project's lock (a new compile, a copy-state clone, a remote-cache pull/push) would see the lock as
+    * free the instant the cancelled request's `Resource` releases it, and could read or write `outputDir` concurrently with the straggler — a classes directory
+    * being cloned or hashed mid-write by a thread the lock has no idea still exists. [[LockFiles.acquireLock]] checks this registry on every attempt and treats
+    * a live registered writer exactly like ordinary lock contention: retry with the same backoff, eventually the same [[LockTimeoutException]] (with
+    * `abandonedWriterStillRunning = true`) if it's still alive past the caller's own timeout. This only ever delays the NEXT acquirer, never the cancelled
+    * request itself — cancellation stays responsive.
+    *
+    * The caller must deregister the same thread (via [[deregisterAbandonedWriter]]) once it actually finishes, in a `finally` that runs on every exit path, not
+    * just the abandoned one — registering only matters for the window it's actually true.
+    */
+  def registerAbandonedWriter(outputDir: Path, thread: Thread): Unit = LockFiles.registerAbandonedWriter(outputDir, thread)
+
+  /** Deregister a thread registered via [[registerAbandonedWriter]]. A no-op if it was never registered (the common case: most compiles finish normally and
+    * never call [[registerAbandonedWriter]] at all) — see that method's doc comment on why callers deregister unconditionally.
+    */
+  def deregisterAbandonedWriter(outputDir: Path, thread: Thread): Unit = LockFiles.deregisterAbandonedWriter(outputDir, thread)
 
   /** Release every lock held by this JVM.
     *
@@ -190,15 +219,37 @@ private[bleep] object LockFiles {
       Some(Holder(pid = fields("pid").toLong, operation = fields("operation"), startedAtMillis = fields("startedAtMillis").toLong))
     } catch { case _: java.nio.file.NoSuchFileException => None }
 
-  def timeoutMessage(subject: String, timeout: scala.concurrent.duration.FiniteDuration, holder: Option[Holder]): String = {
+  def timeoutMessage(
+      subject: String,
+      timeout: scala.concurrent.duration.FiniteDuration,
+      holder: Option[Holder],
+      abandonedWriterStillRunning: Boolean
+  ): String = {
     val base = s"Timeout acquiring lock for $subject after $timeout"
     holder match {
       case Some(h) =>
         val heldForMs = System.currentTimeMillis() - h.startedAtMillis
         s"$base (held by pid ${h.pid}, operation '${h.operation}', started ${heldForMs}ms ago)"
+      case None if abandonedWriterStillRunning =>
+        s"$base (no cross-process lock holder, but an earlier cancelled compile's abandoned thread is still writing to this project's output and has not " +
+          "finished — see the server log for an 'abandoned threads' warning)"
       case None =>
         s"$base (holder unknown: no holder record on disk)"
     }
+  }
+
+  /** Per-`outputDir` registry of abandoned writer threads — see [[ProjectLock.registerAbandonedWriter]]. */
+  private val abandonedWriters = new ConcurrentHashMap[Path, java.util.Set[Thread]]()
+
+  def registerAbandonedWriter(outputDir: Path, thread: Thread): Unit =
+    abandonedWriters.computeIfAbsent(outputDir, _ => ConcurrentHashMap.newKeySet[Thread]()).add(thread): Unit
+
+  def deregisterAbandonedWriter(outputDir: Path, thread: Thread): Unit =
+    Option(abandonedWriters.get(outputDir)).foreach(_.remove(thread): Unit)
+
+  private def hasLiveAbandonedWriter(outputDir: Path): Boolean = {
+    val threads = abandonedWriters.get(outputDir)
+    threads != null && threads.asScala.exists(_.isAlive)
   }
 
   def acquire(
@@ -237,6 +288,10 @@ private[bleep] object LockFiles {
         catch {
           case _: java.nio.file.FileAlreadyExistsException if Files.isDirectory(outputDir) => ()
         }
+
+        // A thread registered via registerAbandonedWriter is still writing into outputDir, outside any lock this JVM is tracking — treat exactly like
+        // ordinary cross-process contention (same retry/backoff/eventual timeout below) rather than granting a lock a straggling writer could still race.
+        if (hasLiveAbandonedWriter(outputDir)) throw new LockNotAcquiredException(subject)
 
         val lock = getLock(lockFile)
         val state = getState(lockFile)
@@ -306,13 +361,15 @@ private[bleep] object LockFiles {
           IO(if (!notified) onContention()) >>
             IO.sleep(retryDelay) >> attempt(remaining - 1, true)
         case _: LockNotAcquiredException =>
-          IO.blocking(readHolder(lockFile)).flatMap(holder => IO.raiseError(new ProjectLock.LockTimeoutException(subject, timeout, holder)))
+          IO.blocking((readHolder(lockFile), hasLiveAbandonedWriter(outputDir))).flatMap { case (holder, stillAbandoned) =>
+            IO.raiseError(new ProjectLock.LockTimeoutException(subject, timeout, holder, stillAbandoned))
+          }
         case e: java.io.IOException if remaining > 1 && isWindowsSharingViolation(e) =>
           // On Windows, antivirus scanners and indexing services can briefly hold exclusive handles
           // on newly-created files. Retry the same way as for lock contention.
           IO.sleep(retryDelay) >> attempt(remaining - 1, notified)
         case e: java.io.IOException if isWindowsSharingViolation(e) =>
-          IO.blocking(readHolder(lockFile)).flatMap(holder => IO.raiseError(new ProjectLock.LockTimeoutException(subject, timeout, holder)))
+          IO.blocking(readHolder(lockFile)).flatMap(holder => IO.raiseError(new ProjectLock.LockTimeoutException(subject, timeout, holder, false)))
         case e =>
           IO.raiseError(e)
       }

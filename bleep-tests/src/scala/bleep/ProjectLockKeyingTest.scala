@@ -125,4 +125,57 @@ class ProjectLockKeyingTest extends AnyFunSuite with Matchers {
       }
     }
   }
+
+  /** Regression tests for `ProjectLock.registerAbandonedWriter`/`deregisterAbandonedWriter`: a thread `ZincBridge.runEcj` could not stop (and could not
+    * interrupt, see that method's own doc comment) keeps writing into `outputDir` after the cancelled compile's own lock Resource has already released —
+    * nothing in `ProjectLock` knew that writer still existed, so the NEXT acquirer of this exact `outputDir` could win the lock and race it. These tests
+    * exercise the registry directly, with a plain `Thread` standing in for the abandoned ECJ thread — no real ECJ/cancellation machinery needed, since the fix
+    * lives entirely in `ProjectLock`'s own bookkeeping, not in how a writer came to be abandoned.
+    */
+  test("a registered abandoned writer blocks the next acquirer, even with no cross-process FileLock held at all") {
+    withTempRoot { root =>
+      val outputDir = outputDirIn(root, "normal")
+      val latch = new java.util.concurrent.CountDownLatch(1)
+      val writer = new Thread(() => latch.await(), "fake-abandoned-writer")
+      writer.setDaemon(true)
+      writer.start()
+      ProjectLock.registerAbandonedWriter(outputDir, writer)
+      try {
+        // No FileLock anywhere is held — only the registry says this outputDir still has a live writer. A short timeout must still fail.
+        val error = exclusive(outputDir, 300.millis, "waiter").use(_ => IO.unit).attempt.unsafeRunSync()
+        val message = error match {
+          case Left(e: ProjectLock.LockTimeoutException) => e.getMessage
+          case other                                     => fail(s"expected a LockTimeoutException while the writer is still alive, got $other")
+        }
+        message should include("abandoned")
+
+        // Let the writer finish, then the same outputDir must become acquirable again — the registry entry alone, once the thread is no longer alive,
+        // must not keep blocking it forever.
+        latch.countDown()
+        writer.join(5000)
+        writer.isAlive shouldBe false
+
+        val acquiredAfterFinish = exclusive(outputDir, 5.seconds, "after-writer-finished").use(_ => IO.pure(true)).unsafeRunSync()
+        acquiredAfterFinish shouldBe true
+      } finally ProjectLock.deregisterAbandonedWriter(outputDir, writer)
+    }
+  }
+
+  test("deregistering a writer that finished normally is a no-op, and does not block the next acquirer") {
+    withTempRoot { root =>
+      val outputDir = outputDirIn(root, "normal")
+      val writer = new Thread(() => (), "fake-writer-that-finishes-immediately")
+      writer.start()
+      writer.join(5000)
+      writer.isAlive shouldBe false
+
+      // Registering an already-finished thread must not block anything — `hasLiveAbandonedWriter` filters on `isAlive`, so this only matters for a
+      // thread that is still running at the moment another acquirer checks.
+      ProjectLock.registerAbandonedWriter(outputDir, writer)
+      try {
+        val acquired = exclusive(outputDir, 5.seconds, "normal-acquire").use(_ => IO.pure(true)).unsafeRunSync()
+        acquired shouldBe true
+      } finally ProjectLock.deregisterAbandonedWriter(outputDir, writer)
+    }
+  }
 }
