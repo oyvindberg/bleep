@@ -362,7 +362,7 @@ object ZincBridge {
         case None           => return Left(s"new classpath entry not in manifest: $entry")
         case Some(expected) =>
           val stat = statFile(entry)
-          if (stat.ctimeMillis != expected.ctimeMillis || stat.mtimeMillis != expected.mtimeMillis || stat.size != expected.size)
+          if (stat.ctimeNanos != expected.ctimeNanos || stat.mtimeNanos != expected.mtimeNanos || stat.size != expected.size)
             return Left(s"classpath entry changed: $entry")
       }
     }
@@ -382,10 +382,10 @@ object ZincBridge {
           return Left(s"output dir gone: $dir")
         }
         val stat = statFile(dir)
-        if (stat.ctimeMillis != expected.ctimeMillis || stat.mtimeMillis != expected.mtimeMillis) {
+        if (stat.ctimeNanos != expected.ctimeNanos || stat.mtimeNanos != expected.mtimeNanos) {
           noopManifestCache.remove(analysisFile)
           return Left(
-            s"output dir stat changed: $dir (ctime ${expected.ctimeMillis}->${stat.ctimeMillis}, mtime ${expected.mtimeMillis}->${stat.mtimeMillis})"
+            s"output dir stat changed: $dir (ctime ${expected.ctimeNanos}->${stat.ctimeNanos}, mtime ${expected.mtimeNanos}->${stat.mtimeNanos})"
           )
         }
       }
@@ -459,8 +459,8 @@ object ZincBridge {
       val (dir, expected) = dirIter.next()
       if (!Files.isDirectory(dir)) return Left(s"source dir gone: $dir")
       val stat = statFile(dir)
-      if (stat.ctimeMillis != expected.ctimeMillis || stat.mtimeMillis != expected.mtimeMillis)
-        return Left(s"source dir stat changed: $dir (ctime ${expected.ctimeMillis}->${stat.ctimeMillis}, mtime ${expected.mtimeMillis}->${stat.mtimeMillis})")
+      if (stat.ctimeNanos != expected.ctimeNanos || stat.mtimeNanos != expected.mtimeNanos)
+        return Left(s"source dir stat changed: $dir (ctime ${expected.ctimeNanos}->${stat.ctimeNanos}, mtime ${expected.mtimeNanos}->${stat.mtimeNanos})")
     }
 
     // Check per-source file stats (from manifest's recorded paths — no directory walk)
@@ -470,7 +470,7 @@ object ZincBridge {
       if (!Files.exists(path)) return Left(s"source gone: $path")
       val stat = statFile(path)
       if (stat.size != expected.size) return Left(s"source size changed: $path (${expected.size} -> ${stat.size})")
-      if (stat.ctimeMillis != expected.ctimeMillis || stat.mtimeMillis != expected.mtimeMillis)
+      if (stat.ctimeNanos != expected.ctimeNanos || stat.mtimeNanos != expected.mtimeNanos)
         if (!contentUnchanged(path, expected)) return Left(s"source content changed: $path")
     }
 
@@ -518,7 +518,7 @@ object ZincBridge {
         case Some(expected) =>
           val stat = statFile(path)
           if (stat.size != expected.size) return Left(s"source size changed: $path (${expected.size} -> ${stat.size})")
-          if (stat.ctimeMillis != expected.ctimeMillis || stat.mtimeMillis != expected.mtimeMillis)
+          if (stat.ctimeNanos != expected.ctimeNanos || stat.mtimeNanos != expected.mtimeNanos)
             // Timestamps moved but the size did not. A checkout, a formatter or a generator
             // re-emitting identical bytes lands here, and zinc would go on to hash the content and
             // find nothing to do. Hash it now instead: one file read against a full invalidation.
