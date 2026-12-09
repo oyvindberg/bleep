@@ -110,14 +110,17 @@ class SourcegenRemoteCacheIT extends IntegrationTestHarness {
         s"pulled output must be byte-identical to what A pushed — a different marker means the generator ran again instead of being served from cache"
       )
 
-      // NOT currently asserted that a subsequent compile skips the generator: `SourcegenState` (PR-sourcegen, the compiled-state-distribution plan's
-      // digest-always staleness rework) now requires a `.bleep/projects/<cross>/sourcegen-state/<main>` record matching the current `GeneratorDigest`
-      // before a consumer is considered Fresh — `RemoteCache.Pull` (PR-remotecache, developed in parallel against the same Stage 1 base) does not yet
-      // write that record when restoring cached sourcegen output, so a workspace that only ever pulled (never ran the generator for real) correctly reads
-      // `SourcegenState.NoRecord` and reruns once. That rerun is itself correct and safe (same deterministic inputs, byte-identical content, no corruption)
-      // — it is a one-time cost until PR-remotecache's Pull is taught to also restore/write this record, not a regression in what gets built. Tracked as a
-      // cross-PR follow-up rather than silently asserted here as passing.
+      // LOAD-BEARING: `SourcegenState` (PR-sourcegen) requires a `.bleep/projects/<cross>/sourcegen-state/<main>` record matching the current
+      // `GeneratorDigest` before a consumer is considered Fresh. `RemoteCache.Pull` now writes that record right after unpacking a cache hit (same fix
+      // that closed the two named follow-ups from the earlier PR chain), so a workspace that only ever pulled — never ran the generator for real — must
+      // read `SourcegenState.Fresh` and skip the generator on its first compile, not rerun it. A rerun here would still be safe (deterministic inputs,
+      // byte-identical content), but it would mean the record was never written, which is exactly what this asserts against.
       commandsB.compile(List(a))
+      val markerAfterCompile = Files.readString(generatedFileB)
+      assert(
+        markerAfterCompile == markerAfterPull,
+        "the generator must not have rerun after the pull — its output's marker would have changed if it had"
+      )
 
       succeed
     } finally {
