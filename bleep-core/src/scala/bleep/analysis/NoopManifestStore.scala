@@ -37,7 +37,10 @@ object NoopManifestStore {
     */
   case class DepAnalysisStat(mtimeMillis: Long, contentHash: Long)
 
-  case class FileStatEntry(ctimeMillis: Long, mtimeMillis: Long, size: Long, contentHash: Long)
+  /** `ctimeNanos`/`mtimeNanos`: nanosecond-resolution timestamps, not the millisecond-truncated values `FileTime.toMillis` would give — see [[statFile]]'s doc
+    * comment for why the precision matters here specifically.
+    */
+  case class FileStatEntry(ctimeNanos: Long, mtimeNanos: Long, size: Long, contentHash: Long)
 
   case class NoopManifest(
       sourceStats: Map[Path, FileStatEntry],
@@ -62,19 +65,33 @@ object NoopManifestStore {
   // v7: classpathStats records each external classpath entry (a resolved dependency jar) — the noop check had no signal at all for a project's own
   // `dependencies:` changing (adding, removing or swapping a coordinate): not a source change, not a dependent project's analysis change, not a
   // compiler-option change. Zinc's own MiniSetup.classpathHash would have caught this, but the whole point of the fast path is skipping Zinc entirely.
-  private val NoopManifestVersion: Byte = 7
+  // v8: FileStatEntry's ctime/mtime moved from millisecond to nanosecond resolution (see statFile's doc comment) — a real production report of a
+  // generated source silently not being recompiled traced to a content change landing in the same millisecond as the recorded stat, with the same
+  // size, which skipped the content-hash fallback entirely. An old v7-or-earlier manifest's millisecond-scale values never match a freshly computed
+  // nanosecond-scale stat, so this bump is for clarity, not correctness — the mismatch would already force a safe recompile either way.
+  private val NoopManifestVersion: Byte = 8
 
   /** Path of the manifest file, sibling to the analysis file. */
   def manifestPath(analysisFile: Path): Path =
     analysisFile.resolveSibling("noop-manifest.bin")
 
-  /** Stat a file: read ctime, mtime, size. */
+  /** Stat a file: read ctime, mtime, size, at whatever precision the filesystem actually gives — nanoseconds, not `FileTime.toMillis`'s truncated value.
+    *
+    * Why this matters: a content change that lands in the same MILLISECOND as the previously recorded stat, with the same size, used to be invisible — the
+    * content hash is only consulted when the timestamp comparison itself detects a difference (see `ZincBridge`'s per-source checks), so a millisecond-tie
+    * meant the hash was never read at all, and a real change silently passed as a noop. Confirmed empirically: two back-to-back writes to the same path land in
+    * the same millisecond easily (within single-digit attempts out of thousands), which matched a real production report of a generated source not being
+    * recompiled. APFS and modern Linux filesystems report nanosecond-resolution timestamps; reading at that resolution instead of truncating to milliseconds
+    * shrinks the collision window by roughly six orders of magnitude. It does not make the race impossible — two writes sharing the exact same
+    * nanosecond-timestamp AND the exact same size is not provably excluded — so this is a mitigation, not a proof, same as every other stat-based shortcut in
+    * this file.
+    */
   def statFile(path: Path): FileStatEntry = {
     val attrs = Files.readAttributes(path, classOf[BasicFileAttributes])
     val ctimeAttr = Files.getAttribute(path, "unix:ctime").asInstanceOf[java.nio.file.attribute.FileTime]
     FileStatEntry(
-      ctimeMillis = ctimeAttr.toMillis,
-      mtimeMillis = attrs.lastModifiedTime().toMillis,
+      ctimeNanos = ctimeAttr.to(java.util.concurrent.TimeUnit.NANOSECONDS),
+      mtimeNanos = attrs.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS),
       size = attrs.size(),
       contentHash = 0L
     )
@@ -303,8 +320,8 @@ object NoopManifestStore {
       out.writeInt(manifest.sourceStats.size)
       manifest.sourceStats.foreach { case (path, stat) =>
         out.writeUTF(path.toString)
-        out.writeLong(stat.ctimeMillis)
-        out.writeLong(stat.mtimeMillis)
+        out.writeLong(stat.ctimeNanos)
+        out.writeLong(stat.mtimeNanos)
         out.writeLong(stat.size)
         out.writeLong(stat.contentHash)
       }
@@ -312,16 +329,16 @@ object NoopManifestStore {
       out.writeInt(manifest.sourceDirStats.size)
       manifest.sourceDirStats.foreach { case (dir, stat) =>
         out.writeUTF(dir.toString)
-        out.writeLong(stat.ctimeMillis)
-        out.writeLong(stat.mtimeMillis)
+        out.writeLong(stat.ctimeNanos)
+        out.writeLong(stat.mtimeNanos)
         out.writeLong(stat.size)
       }
 
       out.writeInt(manifest.outputDirStats.size)
       manifest.outputDirStats.foreach { case (dir, stat) =>
         out.writeUTF(dir.toString)
-        out.writeLong(stat.ctimeMillis)
-        out.writeLong(stat.mtimeMillis)
+        out.writeLong(stat.ctimeNanos)
+        out.writeLong(stat.mtimeNanos)
         out.writeLong(stat.size)
       }
 
@@ -335,8 +352,8 @@ object NoopManifestStore {
       out.writeInt(manifest.classpathStats.size)
       manifest.classpathStats.foreach { case (entry, stat) =>
         out.writeUTF(entry.toString)
-        out.writeLong(stat.ctimeMillis)
-        out.writeLong(stat.mtimeMillis)
+        out.writeLong(stat.ctimeNanos)
+        out.writeLong(stat.mtimeNanos)
         out.writeLong(stat.size)
       }
 
