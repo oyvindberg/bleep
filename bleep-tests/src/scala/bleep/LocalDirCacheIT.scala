@@ -70,15 +70,14 @@ class LocalDirCacheIT extends IntegrationTestHarness {
       val cached = listRelativeFiles(cacheDir)
       assert(cached.size == 1, s"expected 1 cached object, got $cached")
       val cacheKey = cached.head
-      assert(cacheKey.startsWith("v2/greeter/"), s"unexpected cache key: $cacheKey")
+      assert(cacheKey.startsWith("greeter/"), s"unexpected cache key: $cacheKey")
       assert(cacheKey.endsWith(".tar.gz"), s"unexpected cache key extension: $cacheKey")
       assert(!cached.exists(_.endsWith(".tmp")), s"temp files must not survive an atomic put: $cached")
 
-      // Archive must ship classes + analysis but never the per-machine noop manifest. Stored bytes are checksum-prefixed
-      // (CacheStore.putObject/getObject) — strip that layer before handing the rest to TarGz, same as a real getObject call would.
+      // Archive must ship classes + analysis but never the per-machine noop manifest.
       val unpackDir = Files.createTempDirectory("bleep-local-cache-inspect-")
       try {
-        TarGz.unpack(CacheStore.unwrapChecksum(cacheKey, Files.readAllBytes(cacheDir.resolve(cacheKey))), unpackDir)
+        TarGz.unpack(Files.readAllBytes(cacheDir.resolve(cacheKey)), unpackDir)
         val archived = listRelativeFiles(unpackDir)
         assert(archived.exists(_.endsWith("Greeter.class")), s"archive missing classes: $archived")
         assert(archived.exists(_ == ".zinc/analysis.zip"), s"archive missing analysis: $archived")
@@ -354,12 +353,14 @@ class LocalDirCacheIT extends IntegrationTestHarness {
     }
   }
 
-  /** Regression test for a real bug found by adversarially corrupting a pushed cache entry: before `CacheStore.getObject` verified a checksum, a single flipped
-    * bit in a stored archive that happened to keep the gzip/tar stream structurally valid was unpacked without complaint — `pull` logged a normal hit, exit 0,
-    * while silently writing wrong class bytes (or, when the flip landed on a `/` in a tar path header, writing nothing at all under the correct path and
-    * nothing under the wrong one either erroring). Both were reproduced empirically (a sweep of single-bit flips across a real pushed archive, not kept as a
-    * test — too slow and non-deterministic to run routinely) before this fix. This test pins the fix with one deterministic flip directly in the content
-    * region, past the checksum prefix, so it exercises exactly the case that used to pass silently.
+  /** Regression test for a real bug found by adversarially corrupting a pushed cache entry: `TarGz.unpack`'s end-of-archive detection used to treat a SHORT
+    * read the exact same way as the real POSIX two-zero-block terminator — stopping immediately, without ever reading the rest of the gzip stream. That meant
+    * `GZIPInputStream` never reached its own end-of-stream state, so its CRC32+ISIZE trailer (covering every byte of the whole decompressed payload, every tar
+    * header included, not just file content) was never validated. A corrupted archive that still looked structurally plausible past that point unpacked without
+    * complaint — `pull` logged a normal hit, exit 0, while silently serving wrong or missing files. Reproduced empirically (a sweep of single-bit flips across
+    * a real pushed archive, not kept as a test — too slow and non-deterministic to run routinely) before this fix: some flips threw, some were harmless, and a
+    * real, non-trivial fraction were silently served wrong or silently dropped — zero of either after the fix, across the same sweep. This test pins the fix
+    * with one deterministic flip directly in the content region, so it exercises exactly the case that used to pass silently.
     */
   integrationTest("local dir cache: a corrupted cache entry makes pull fail loudly instead of silently serving (or dropping) wrong bytes") { ws =>
     val cacheDir = Files.createTempDirectory("bleep-local-cache-corrupt-")
@@ -396,21 +397,22 @@ class LocalDirCacheIT extends IntegrationTestHarness {
       assert(cached.size == 1, s"expected exactly 1 cached object, got $cached")
       val entryPath = cacheDir.resolve(cached.head)
 
-      // Flip one bit well past the 32-byte checksum prefix, inside the archive content itself — the exact region that used to be trusted unconditionally.
+      // Flip one bit well past the first entry's 512-byte tar header, inside real file content — the exact region that used to be trusted unconditionally
+      // once the (buggy) end-of-archive check had already run past it.
       val bytes = Files.readAllBytes(entryPath)
-      val flipAt = 40.min(bytes.length - 1)
+      val flipAt = 600.min(bytes.length - 1)
       bytes(flipAt) = (bytes(flipAt) ^ 0x01).toByte
       Files.write(entryPath, bytes): Unit
 
       FileUtils.deleteDirectory(projectPaths.targetDir)
       assert(!Files.exists(classFile), "wipe should have removed local classes")
 
-      // The per-project pull work runs inside an ExecutorService task (RemoteCache.Pull.run), so a thrown BleepException surfaces wrapped in an
+      // The per-project pull work runs inside an ExecutorService task (RemoteCache.Pull.run), so a thrown exception surfaces wrapped in an
       // ExecutionException when `futures.forEach { f => f.get() }` reports it — same shape as the pre-existing "file vanished mid-digest-walk" throw
       // right next to this code, not a clean Left(_). Matches this codebase's own established idiom for asserting on it (see e.g. KspBasicIT).
       val ex = intercept[Throwable](RemoteCache.Pull(projects = Array.empty, unsafeSeedRef = None).run(started))
       val msg = Option(ex.getMessage).getOrElse("") + Option(ex.getCause).map(_.getMessage).getOrElse("")
-      assert(msg.contains("corrupted"), s"failure should name the reason: $msg")
+      assert(msg.toLowerCase.contains("corrupt"), s"failure should name the reason: $msg")
 
       // The whole point: no half-written, wrong, or misplaced files land locally just because the archive was corrupt.
       assert(!Files.exists(classFile), "a failed pull must not have written anything, correct or not, under the expected path")
