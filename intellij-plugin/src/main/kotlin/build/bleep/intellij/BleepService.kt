@@ -1,11 +1,6 @@
 package build.bleep.intellij
 
 import com.intellij.openapi.Disposable
-import com.intellij.openapi.actionSystem.ActionManager
-import com.intellij.openapi.actionSystem.AnActionEvent
-import com.intellij.openapi.actionSystem.DataContext
-import com.intellij.openapi.actionSystem.Presentation
-import com.intellij.openapi.actionSystem.ex.ActionUtil
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
@@ -558,76 +553,56 @@ class BleepService(private val project: Project) : Disposable {
 
         LOG.info("Triggering BSP sync for project at $basePath")
 
-        // Try to invoke BSP refresh action
-        @Suppress("DEPRECATION")
+        // Go straight to a path-scoped refresh of this project under BSP_SYSTEM_ID. The generic
+        // "refresh all" actions (ExternalSystem.RefreshAllProjects etc.) only refresh projects
+        // already registered as linked with their external system - for a bleep project that has
+        // never been linked before, they are a silent no-op, and the old code here reported fake
+        // success the instant it fired one, without ever checking whether anything happened.
         try {
-            val actionManager = ActionManager.getInstance()
+            val importSpec = ImportSpecBuilder(project, BSP_SYSTEM_ID)
+                .use(ProgressExecutionMode.IN_BACKGROUND_ASYNC)
+                .callback(object : ExternalProjectRefreshCallback {
+                    override fun onSuccess(externalProject: com.intellij.openapi.externalSystem.model.DataNode<com.intellij.openapi.externalSystem.model.project.ProjectData>?) {
+                        if (project.isDisposed) {
+                            LOG.warn("BSP refresh completed but project was disposed")
+                            return
+                        }
+                        // Resolving the project only fetches the data and caches it; this low-level
+                        // callback is handed the raw DataNode instead of the framework importing it
+                        // automatically (unlike the higher-level refresh APIs Gradle/Maven use), so
+                        // without this call the resolve "succeeds" but no modules/content roots ever
+                        // get created - which is exactly what we were seeing.
+                        if (externalProject != null) {
+                            LOG.info("BSP resolve succeeded, importing project data")
+                            com.intellij.openapi.externalSystem.service.project.ProjectDataManager.getInstance()
+                                .importData(externalProject, project, true)
+                        } else {
+                            LOG.warn("BSP resolve succeeded but returned no project data")
+                        }
+                        bspStatus = BspStatus.CONNECTED
+                        onComplete(true, null)
+                    }
 
-            // Try different possible BSP action IDs
-            val actionIds = listOf(
-                "bsp.ReloadAllProjects",
-                "bsp.ReloadProject",
-                "ExternalSystem.RefreshAllProjects",
-                "BSP.ReimportProject"
-            )
-
-            var actionInvoked = false
-            for (actionId in actionIds) {
-                val action = actionManager.getAction(actionId)
-                if (action != null) {
-                    LOG.info("Found BSP action: $actionId")
-                    val dataContext = DataContext { dataId ->
-                        when (dataId) {
-                            "project" -> project
-                            else -> null
+                    override fun onFailure(errorMessage: String, errorDetails: String?) {
+                        if (project.isDisposed) {
+                            LOG.warn("BSP refresh failed and project was disposed")
+                            return
+                        }
+                        // Check if failure was due to already running sync
+                        if (errorMessage.contains("already.running") || errorMessage.contains("already running")) {
+                            LOG.info("BSP sync already running (detected in callback): $errorMessage")
+                            onComplete(false, "BSP sync already in progress")
+                        } else {
+                            LOG.warn("BSP project refresh failed: $errorMessage\nDetails: $errorDetails")
+                            bspStatus = BspStatus.ERROR
+                            val fullError = if (errorDetails != null) "$errorMessage: $errorDetails" else errorMessage
+                            onComplete(false, "BSP import failed: $fullError")
                         }
                     }
-                    val event = AnActionEvent.createFromAnAction(action, null, "", dataContext)
-                    ActionUtil.performAction(action, event)
-                    actionInvoked = true
-                    bspStatus = BspStatus.CONNECTED
-                    onComplete(true, null)
-                    break
-                }
-            }
+                })
+                .build()
 
-            if (!actionInvoked) {
-                LOG.info("No BSP action found, falling back to ExternalSystemUtil")
-                // Fallback to external system refresh
-                val importSpec = ImportSpecBuilder(project, BSP_SYSTEM_ID)
-                    .use(ProgressExecutionMode.IN_BACKGROUND_ASYNC)
-                    .callback(object : ExternalProjectRefreshCallback {
-                        override fun onSuccess(externalProject: com.intellij.openapi.externalSystem.model.DataNode<com.intellij.openapi.externalSystem.model.project.ProjectData>?) {
-                            if (project.isDisposed) {
-                                LOG.warn("BSP refresh completed but project was disposed")
-                                return
-                            }
-                            LOG.info("BSP project refresh succeeded")
-                            bspStatus = BspStatus.CONNECTED
-                            onComplete(true, null)
-                        }
-
-                        override fun onFailure(errorMessage: String, errorDetails: String?) {
-                            if (project.isDisposed) {
-                                LOG.warn("BSP refresh failed and project was disposed")
-                                return
-                            }
-                            // Check if failure was due to already running sync
-                            if (errorMessage.contains("already.running") || errorMessage.contains("already running")) {
-                                LOG.info("BSP sync already running (detected in callback): $errorMessage")
-                                onComplete(false, "BSP sync already in progress")
-                            } else {
-                                LOG.warn("BSP project refresh failed: $errorMessage\nDetails: $errorDetails")
-                                bspStatus = BspStatus.ERROR
-                                val fullError = if (errorDetails != null) "$errorMessage: $errorDetails" else errorMessage
-                                onComplete(false, "BSP import failed: $fullError")
-                            }
-                        }
-                    })
-                    .build()
-
-                ExternalSystemUtil.refreshProject(basePath.absolutePath, importSpec)
-            }
+            ExternalSystemUtil.refreshProject(basePath.absolutePath, importSpec)
         } catch (e: Exception) {
             LOG.error("Failed to refresh BSP project", e)
             onComplete(false, "BSP refresh exception: ${e.message}")

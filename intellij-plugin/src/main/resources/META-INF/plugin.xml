@@ -28,6 +28,9 @@
         <!-- Project detection - order="first" to appear before Gradle -->
         <projectOpenProcessor implementation="build.bleep.intellij.BleepProjectOpenProcessor" order="first"/>
 
+        <!-- Lets the platform auto-detect and import bleep.yaml on first open, same as Gradle/Maven/BSP -->
+        <externalSystemUnlinkedProjectAware implementation="build.bleep.intellij.BleepUnlinkedProjectAware"/>
+
         <!-- Startup activity -->
         <postStartupActivity implementation="build.bleep.intellij.BleepStartupActivity"/>
 

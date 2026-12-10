@@ -37,10 +37,17 @@ class BleepProjectOpenProcessor : ProjectOpenProcessor() {
     ): Project? {
         LOG.info("Opening bleep project at ${virtualFile.path}")
 
+        // No .idea yet means this directory has never been opened as an IntelliJ project before.
+        // Flagging it as new matches what the platform's own generic folder-opener does, which is
+        // what lets UnlinkedProjectStartupActivity recognize and auto-import it on this same open
+        // instead of only after a later restart.
+        val isNewProject = virtualFile.findChild(".idea")?.exists() != true
+
         val projectPath = Path.of(virtualFile.path)
         val options = OpenProjectTask {
             this.forceOpenInNewFrame = forceOpenInNewFrame
             this.projectToClose = projectToClose
+            this.isNewProject = isNewProject
         }
 
         val project = ProjectManagerEx.getInstanceEx().openProject(projectPath, options)
