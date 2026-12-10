@@ -44,6 +44,7 @@ object NoopManifestStore {
       sourceDirStats: Map[Path, FileStatEntry], // source dir + subdirs → stat (detects file add/delete)
       outputDirStats: Map[Path, FileStatEntry], // output dir + subdirs → stat (detects class file add/delete)
       depAnalysisStats: Map[Path, DepAnalysisStat], // outputDir → dep analysis mtime + content hash
+      classpathStats: Map[Path, FileStatEntry], // external classpath entry (a jar, not another project's output dir — see regenerateFromLocal) → stat
       optionsHash: Long,
       cachedResult: ProjectCompileSuccess
   )
@@ -58,7 +59,10 @@ object NoopManifestStore {
   // v4: sourceDirStats records source roots *and every nested subdirectory*. v3 recorded
   // only the top-level roots, so a file added in a nested package dir bumped no recorded
   // mtime and the project was wrongly declared a noop. v3 manifests are a cache miss.
-  private val NoopManifestVersion: Byte = 6
+  // v7: classpathStats records each external classpath entry (a resolved dependency jar) — the noop check had no signal at all for a project's own
+  // `dependencies:` changing (adding, removing or swapping a coordinate): not a source change, not a dependent project's analysis change, not a
+  // compiler-option change. Zinc's own MiniSetup.classpathHash would have caught this, but the whole point of the fast path is skipping Zinc entirely.
+  private val NoopManifestVersion: Byte = 7
 
   /** Path of the manifest file, sibling to the analysis file. */
   def manifestPath(analysisFile: Path): Path =
@@ -80,6 +84,13 @@ object NoopManifestStore {
     * `path` — see that method's doc comment for why that's the one case this doesn't throw.
     */
   def statSourceFile(path: Path): Option[FileStatEntry] = hashContent(path).map(h => statFile(path).copy(contentHash = h))
+
+  /** As [[statFile]], but `None` instead of throwing when `path` has vanished since the caller decided to stat it — the same narrow race [[hashContent]] and
+    * [[bleep.Digests]]'s own `D4` boundary exist for, here for a classpath entry rather than a source file.
+    */
+  def statFileIfExists(path: Path): Option[FileStatEntry] =
+    try Some(statFile(path))
+    catch { case _: java.nio.file.NoSuchFileException => None }
 
   /** FNV-1a over the file's bytes. Not cryptographic: it only has to change when the content does, and a source file we mis-hash costs a recompile, not a wrong
     * answer — zinc still does the real comparison.
@@ -184,19 +195,21 @@ object NoopManifestStore {
     hash
   }
 
-  /** Build + write a manifest by stat'ing the local filesystem. Used by both ZincBridge (post-compile) and RemoteCache.Pull (post-extraction).
+  /** Build + write a manifest by stat'ing the local filesystem. Called only from `ZincBridge`'s own post-compile write (D8 deleted the one other caller,
+    * `RemoteCache.Pull`'s post-extraction regeneration — see `commands.RemoteCache`'s own doc comment).
     *
     * Returns the constructed manifest so the caller can populate any in-memory cache. `None` on Windows (no-op, `ctimeAvailable` is false), and also when a
-    * source file or a dependency's analysis file this needs to stat vanishes mid-walk (finding 11: this used to paper over that with a `DepAnalysisStat(0,0)`
-    * sentinel for a missing dependency analysis — now it abandons the whole regeneration instead of writing a manifest built from a known-wrong entry; the
-    * caller already succeeded its compile before calling this, so declining to write a fresh manifest just means the next compile takes the real Zinc path
-    * instead of the fast one, never a wrong answer).
+    * source file, a dependency's analysis file, or a classpath entry this needs to stat vanishes mid-walk (finding 11: this used to paper over that with a
+    * `DepAnalysisStat(0,0)` sentinel for a missing dependency analysis — now it abandons the whole regeneration instead of writing a manifest built from a
+    * known-wrong entry; the caller already succeeded its compile before calling this, so declining to write a fresh manifest just means the next compile takes
+    * the real Zinc path instead of the fast one, never a wrong answer).
     */
   def regenerateFromLocal(
       analysisFile: Path,
       sourceDirs: Set[Path],
       sourceFiles: Array[Path],
       dependencyAnalyses: Map[Path, Path],
+      classpath: Seq[Path],
       language: ProjectLanguage.ScalaJava,
       ecjVersion: Option[String],
       determinants: OutputDeterminants,
@@ -243,6 +256,21 @@ object NoopManifestStore {
     }
     val depStats = depStatsBuilder.result()
 
+    // Stat every EXTERNAL classpath entry — a resolved dependency jar, not another project's own output dir (those are directories, already covered more
+    // precisely above via depAnalysisStats, which can tell "recompiled but byte-identical" apart from a real change; a jar never recompiles in place like
+    // that, so a cheap stat is enough here). This is the one signal that catches a project's own `dependencies:` changing — adding, removing or swapping a
+    // coordinate — with no source file and no dependent project's analysis touched at all.
+    val classpathStatsBuilder = Map.newBuilder[Path, FileStatEntry]
+    val cpIter = classpath.filter(Files.isRegularFile(_)).iterator
+    while (cpIter.hasNext) {
+      val entry = cpIter.next()
+      statFileIfExists(entry) match {
+        case Some(stat) => classpathStatsBuilder += entry -> stat
+        case None       => return None // vanished mid-walk — decline this round, same as a vanished source or dependency analysis above
+      }
+    }
+    val classpathStats = classpathStatsBuilder.result()
+
     // Stat output directories (outputDir + all subdirs).
     // Directory mtime changes on file add/delete — catches class file deletion cheaply.
     val outputDirStatsMap: Map[Path, FileStatEntry] =
@@ -253,6 +281,7 @@ object NoopManifestStore {
       sourceDirStats = sourceDirStatsMap,
       outputDirStats = outputDirStatsMap,
       depAnalysisStats = depStats,
+      classpathStats = classpathStats,
       optionsHash = computeOptionsHash(language, ecjVersion, determinants, buildDir),
       cachedResult = result
     )
@@ -301,6 +330,14 @@ object NoopManifestStore {
         out.writeUTF(outputDir.toString)
         out.writeLong(stat.mtimeMillis)
         out.writeLong(stat.contentHash)
+      }
+
+      out.writeInt(manifest.classpathStats.size)
+      manifest.classpathStats.foreach { case (entry, stat) =>
+        out.writeUTF(entry.toString)
+        out.writeLong(stat.ctimeMillis)
+        out.writeLong(stat.mtimeMillis)
+        out.writeLong(stat.size)
       }
 
       out.writeUTF(manifest.cachedResult.outputDir.toString)
@@ -384,6 +421,19 @@ object NoopManifestStore {
         i += 1
       }
 
+      val classpathCount = in.readInt()
+      val classpathStatsBuilder = Map.newBuilder[Path, FileStatEntry]
+      classpathStatsBuilder.sizeHint(classpathCount)
+      i = 0
+      while (i < classpathCount) {
+        val entry = Path.of(in.readUTF())
+        val cpCtime = in.readLong()
+        val cpMtime = in.readLong()
+        val cpSize = in.readLong()
+        classpathStatsBuilder += entry -> FileStatEntry(cpCtime, cpMtime, cpSize, 0L)
+        i += 1
+      }
+
       val outputDir = Path.of(in.readUTF())
       val analysisPathStr = in.readUTF()
       val cachedAnalysisFile = if (analysisPathStr.isEmpty) None else Some(Path.of(analysisPathStr))
@@ -402,6 +452,7 @@ object NoopManifestStore {
           sourceDirStats = sourceDirStatsBuilder.result(),
           outputDirStats = outputDirStatsBuilder.result(),
           depAnalysisStats = depStatsBuilder.result(),
+          classpathStats = classpathStatsBuilder.result(),
           optionsHash = optionsHash,
           cachedResult = ProjectCompileSuccess(outputDir, classFilesBuilder.result(), cachedAnalysisFile)
         )
