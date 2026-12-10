@@ -79,14 +79,15 @@ class RemoteCacheIT extends IntegrationTestHarness {
       // Server should have exactly one object: <prefix>/<project>/<digest>.tar.gz.
       assert(server.size == 1, s"expected 1 cached object, got ${server.keys}")
       val cacheKey = server.keys.head
-      assert(cacheKey.startsWith("cache-prefix/greeter/"), s"unexpected cache key: $cacheKey")
+      assert(cacheKey.startsWith("cache-prefix/v2/greeter/"), s"unexpected cache key: $cacheKey")
       assert(cacheKey.endsWith(".tar.gz"), s"unexpected cache key extension: $cacheKey")
 
-      // Inspect archive contents: classes + analysis must be present, noop-manifest.bin must NOT be.
+      // Inspect archive contents: classes + analysis must be present, noop-manifest.bin must NOT be. Stored bytes are checksum-prefixed
+      // (CacheStore.putObject/getObject) — strip that layer before handing the rest to TarGz, same as a real getObject call would.
       val uploaded = server.get(cacheKey).getOrElse(fail(s"object missing for $cacheKey"))
       val unpackDir = Files.createTempDirectory("bleep-cache-inspect-")
       try {
-        TarGz.unpack(uploaded, unpackDir)
+        TarGz.unpack(CacheStore.unwrapChecksum(cacheKey, uploaded), unpackDir)
         val archived = listRelativeFiles(unpackDir)
         assert(archived.exists(_.endsWith("Greeter.class")), s"archive missing classes: $archived")
         assert(archived.exists(_ == ".zinc/analysis.zip"), s"archive missing analysis: $archived")
@@ -230,7 +231,7 @@ class RemoteCacheIT extends IntegrationTestHarness {
       assert(server.size == 1, s"expected 1 cached object, got ${server.keys}")
 
       val cacheKey = server.keys.head
-      assert(cacheKey.startsWith("cache-prefix/probe+test/"), s"stored key should contain the decoded literal '+', got: $cacheKey")
+      assert(cacheKey.startsWith("cache-prefix/v2/probe+test/"), s"stored key should contain the decoded literal '+', got: $cacheKey")
 
       // The wire path must carry the project name's '+' as '%2B', never as a raw '+' — that's the actual bug: a raw '+' signs consistently with itself
       // locally, but not with AWS S3's own canonicalization of what it received.

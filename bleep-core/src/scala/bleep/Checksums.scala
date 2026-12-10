@@ -22,6 +22,7 @@ object Checksums {
   object Algorithm {
     case object Md5 extends Algorithm("md5")
     case object Sha1 extends Algorithm("sha1")
+    case object Sha256 extends Algorithm("SHA-256")
   }
 
   def apply(files: Map[RelPath, Array[Byte]], algorithms: List[Algorithm]): Map[RelPath, Array[Byte]] =
