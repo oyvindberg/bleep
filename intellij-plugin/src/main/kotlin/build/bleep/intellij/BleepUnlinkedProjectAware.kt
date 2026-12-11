@@ -6,8 +6,10 @@ import com.intellij.openapi.externalSystem.autolink.ExternalSystemProjectLinkLis
 import com.intellij.openapi.externalSystem.autolink.ExternalSystemUnlinkedProjectAware
 import com.intellij.openapi.externalSystem.model.ProjectSystemId
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VirtualFile
 import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Lets the platform's own "unlinked project" scanner (UnlinkedProjectStartupActivity) discover a
@@ -31,6 +33,11 @@ class BleepUnlinkedProjectAware : ExternalSystemUnlinkedProjectAware {
 
     override val systemId: ProjectSystemId = SYSTEM_ID
 
+    // One shared instance of this class serves every open project, so subscribers are tracked
+    // per-project and only notified for the project they subscribed on.
+    private data class Subscriber(val project: Project, val listener: ExternalSystemProjectLinkListener)
+    private val subscribers = CopyOnWriteArrayList<Subscriber>()
+
     override fun buildFileExtensions(): Array<String> = arrayOf("yaml")
 
     override fun isBuildFile(project: Project, buildFile: VirtualFile): Boolean =
@@ -48,7 +55,13 @@ class BleepUnlinkedProjectAware : ExternalSystemUnlinkedProjectAware {
     override fun linkAndLoadProject(project: Project, externalProjectPath: String) {
         LOG.info("Auto-linking bleep project at $externalProjectPath")
         BleepService.getInstance(project).setupIde { success, errorMessage ->
-            if (!success) {
+            if (success) {
+                // Tell the platform the project is now linked so it can dismiss the "unlinked
+                // project" notification itself - without this, the notification can be left
+                // showing even after we've already imported everything, and clicking it again
+                // just redundantly re-runs the same setup.
+                notify(project, externalProjectPath) { onProjectLinked(it) }
+            } else {
                 LOG.warn("Automatic bleep setup-ide on project open failed: $errorMessage")
             }
         }
@@ -56,10 +69,16 @@ class BleepUnlinkedProjectAware : ExternalSystemUnlinkedProjectAware {
 
     override suspend fun unlinkProject(project: Project, externalProjectPath: String) {
         File(externalProjectPath, ".bsp/bleep.json").delete()
+        notify(project, externalProjectPath) { onProjectUnlinked(it) }
     }
 
     override fun subscribe(project: Project, listener: ExternalSystemProjectLinkListener, parentDisposable: Disposable) {
-        // Linking only ever happens through linkAndLoadProject/unlinkProject above; no other
-        // component changes bleep's link state out from under us, so there's nothing to forward.
+        val subscriber = Subscriber(project, listener)
+        subscribers.add(subscriber)
+        Disposer.register(parentDisposable) { subscribers.remove(subscriber) }
+    }
+
+    private fun notify(project: Project, externalProjectPath: String, invoke: ExternalSystemProjectLinkListener.(String) -> Unit) {
+        subscribers.filter { it.project == project }.forEach { it.listener.invoke(externalProjectPath) }
     }
 }
