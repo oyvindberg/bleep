@@ -11,6 +11,12 @@ import scala.jdk.StreamConverters.*
   */
 object TarGz {
 
+  /** Sanity ceiling for a single tar entry's declared size, checked before ever allocating a buffer for it. Generous on purpose: this only needs to reject a
+    * corrupted/implausible size field, never a legitimate one -- nothing this mechanism caches (one project's compiled classes, one sourcegen declaration's
+    * output) comes anywhere near 1 GiB for a single file.
+    */
+  private val maxPlausibleEntrySize: Long = 1L << 30
+
   /** Create a tar.gz archive from a directory tree.
     *
     * @param root
@@ -95,9 +101,12 @@ object TarGz {
         } else {
           val typeFlag = headerBuf(156)
           val size = extractOctal(headerBuf, 124, 12)
-          // A corrupted size field could otherwise demand an absurd or negative allocation; nothing legitimate ever exceeds the archive's own
-          // total length, so that's a cheap, always-safe upper bound to reject against before ever allocating.
-          if (size < 0 || size > archive.length)
+          // A corrupted size field could otherwise demand an absurd or negative allocation. This used to bound against the archive's own
+          // *compressed* byte length, which is wrong: an entry's size here is uncompressed, and a small, highly-compressible entry (generated
+          // source text is exactly this) can legitimately be larger uncompressed than the whole gzip archive is compressed -- that false
+          // positive rejected perfectly valid cache entries as "corrupt". Bound against a fixed, generous ceiling instead; nothing this
+          // mechanism was ever meant to cache (compiled classes, generated sources) comes anywhere close to it.
+          if (size < 0 || size > TarGz.maxPlausibleEntrySize)
             throw new java.io.IOException(s"corrupt tar stream: implausible entry size $size")
 
           if (typeFlag == 'x'.toByte) {
