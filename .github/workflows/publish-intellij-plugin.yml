@@ -1,0 +1,43 @@
+name: Publish IntelliJ Plugin
+
+# Separate tag namespace from bleep's own `v*` releases (.github/workflows/build.yml) -
+# the plugin's pluginVersion in intellij-plugin/gradle.properties is versioned
+# independently of bleep itself, so it needs its own trigger.
+on:
+  push:
+    tags: [ 'intellij-v*' ]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: intellij-plugin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Check tag matches pluginVersion
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag_version="${GITHUB_REF_NAME#intellij-v}"
+          plugin_version="$(grep '^pluginVersion' gradle.properties | cut -d= -f2 | tr -d ' ')"
+          if [[ "$tag_version" != "$plugin_version" ]]; then
+            echo "Tag $GITHUB_REF_NAME doesn't match pluginVersion=$plugin_version in gradle.properties" >&2
+            exit 1
+          fi
+      - name: Publish to JetBrains Marketplace
+        run: ./gradlew publishPlugin
+        env:
+          JETBRAINS_CERTIFICATE_CHAIN: ${{ secrets.JETBRAINS_CERTIFICATE_CHAIN }}
+          JETBRAINS_PRIVATE_KEY: ${{ secrets.JETBRAINS_PRIVATE_KEY }}
+          JETBRAINS_PRIVATE_KEY_PASSWORD: ${{ secrets.JETBRAINS_PRIVATE_KEY_PASSWORD }}
+          JETBRAINS_PUBLISH_TOKEN: ${{ secrets.JETBRAINS_PUBLISH_TOKEN }}
