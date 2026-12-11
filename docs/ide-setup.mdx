@@ -1,10 +1,11 @@
 # IDE setup
 
 Bleep speaks **BSP** (the Build Server Protocol). Any BSP-aware
-editor. IntelliJ IDEA, VS Code with Metals, Vim/Neovim with
+editor, IntelliJ IDEA, VS Code with Metals, Vim/Neovim with
 nvim-metals, Emacs with lsp-metals, talks to bleep over the
-protocol that already exists in the JVM ecosystem. There's no bleep
-IDE plugin to install.
+protocol that already exists in the JVM ecosystem. For most editors
+there's no bleep-specific plugin to install. IntelliJ IDEA has one
+anyway, since it can automate the setup described below.
 
 ## One-time setup
 
@@ -23,6 +24,50 @@ project to `bleep.yaml` doesn't require it.
 
 ## IntelliJ IDEA
 
+The easiest path is the
+[Bleep plugin](https://plugins.jetbrains.com/plugin/37248-bleep) from
+JetBrains Marketplace (**Settings → Plugins → Marketplace**, search
+"Bleep"). Once it's installed, just open the build directory with
+**File → Open** (not *Import Project*): the plugin notices the
+`bleep.yaml`, downloads the matching bleep binary for your OS/arch,
+and imports the project through BSP, no manual `setup-ide` step
+needed.
+
+Beyond that first import, the plugin adds a **Bleep** tool window
+with three tabs:
+
+- **Project Picker** — a tree of your projects, arranged so each
+  project's dependencies appear above it. Checking a project selects
+  it and everything it depends on, since it won't compile without
+  them. Unchecking only removes that one project, it doesn't cascade
+  to whatever depends on it, so it's possible to end up with a
+  selection where something you kept still needs a project you just
+  dropped. That's deliberate: the plugin would rather let you see and
+  fix an inconsistent selection than guess what you meant.
+  Unchecking a project only changes what the *IDE* imports, same as
+  running [`bleep setup-ide`](/docs/reference/cli/setup-ide/) with a
+  narrower project list, it doesn't touch `bleep.yaml` or remove
+  anything from the build itself. Click **Sync** to apply the
+  current selection.
+- **Run Scripts** — every [script](/docs/concepts/bleep-scripts/) and
+  source generator declared in your build, runnable or debuggable
+  with one click through IntelliJ's normal run tooling, no terminal
+  needed.
+- **Build Actions** — common maintenance commands (`normalize`,
+  `update-deps`/`update-dep`, `templates-reapply`,
+  `project-rename`/`project-merge-into`/`projects-move`, and more)
+  from a form in the IDE instead of the command line.
+
+This all works the same whether your projects are Java, Kotlin, or
+Scala, the plugin doesn't special-case a language. Java and Kotlin
+are handled by IntelliJ's own bundled support once BSP has imported
+the project; for Scala, install the Scala plugin as usual.
+
+### Without the plugin
+
+The plugin is a convenience layer over the same BSP file every other
+editor uses, so it isn't required:
+
 1. Run [`bleep setup-ide`](/docs/reference/cli/setup-ide/).
 2. **File → Open** (not *Import Project*). Navigate to the build
    directory and accept.
@@ -32,11 +77,6 @@ Don't import as a Maven, Gradle, or sbt project, even if the repo
 has any of those files left around (e.g., from a previous build
 tool). Bleep imports through BSP, and that path is the one IntelliJ
 runs incremental compile against.
-
-For Java-only projects, IntelliJ's bundled support is the most
-polished option. For Scala, install the Scala plugin. For Kotlin,
-the bundled Kotlin plugin handles `.kt` files automatically once BSP
-has imported the project.
 
 ## VS Code with Metals
 
