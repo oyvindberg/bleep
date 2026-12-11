@@ -352,4 +352,72 @@ class LocalDirCacheIT extends IntegrationTestHarness {
       FileUtils.deleteDirectory(cacheDir)
     }
   }
+
+  /** Regression test for a real bug found by adversarially corrupting a pushed cache entry: `TarGz.unpack`'s end-of-archive detection used to treat a SHORT
+    * read the exact same way as the real POSIX two-zero-block terminator — stopping immediately, without ever reading the rest of the gzip stream. That meant
+    * `GZIPInputStream` never reached its own end-of-stream state, so its CRC32+ISIZE trailer (covering every byte of the whole decompressed payload, every tar
+    * header included, not just file content) was never validated. A corrupted archive that still looked structurally plausible past that point unpacked without
+    * complaint — `pull` logged a normal hit, exit 0, while silently serving wrong or missing files. Reproduced empirically (a sweep of single-bit flips across
+    * a real pushed archive, not kept as a test — too slow and non-deterministic to run routinely) before this fix: some flips threw, some were harmless, and a
+    * real, non-trivial fraction were silently served wrong or silently dropped — zero of either after the fix, across the same sweep. This test pins the fix
+    * with one deterministic flip directly in the content region, so it exercises exactly the case that used to pass silently.
+    */
+  integrationTest("local dir cache: a corrupted cache entry makes pull fail loudly instead of silently serving (or dropping) wrong bytes") { ws =>
+    val cacheDir = Files.createTempDirectory("bleep-local-cache-corrupt-")
+    try {
+      ws.yaml(
+        s"""remote-cache:
+           |  uri: ${cacheDir.toUri}
+           |
+           |projects:
+           |  greeter:
+           |    platform:
+           |      name: jvm
+           |    scala:
+           |      version: 3.3.3
+           |""".stripMargin
+      )
+      ws.file(
+        "greeter/src/scala/com/test/Greeter.scala",
+        """package com.test
+          |object Greeter { def hello: String = "hi" }
+          |""".stripMargin
+      )
+
+      val (started, _, _) = ws.start()
+      val greeter = model.CrossProjectName(model.ProjectName("greeter"), None)
+      ws.compileAll()
+
+      val projectPaths = started.projectPaths(greeter)
+      val classFile = projectPaths.classes.resolve("com/test/Greeter.class")
+
+      RemoteCache.Push(projects = Array.empty, force = false, allowUnsafeSeeded = false).run(started).fold(e => fail(s"push failed: ${e.getMessage}"), identity)
+
+      val cached = listRelativeFiles(cacheDir)
+      assert(cached.size == 1, s"expected exactly 1 cached object, got $cached")
+      val entryPath = cacheDir.resolve(cached.head)
+
+      // Flip one bit well past the first entry's 512-byte tar header, inside real file content — the exact region that used to be trusted unconditionally
+      // once the (buggy) end-of-archive check had already run past it.
+      val bytes = Files.readAllBytes(entryPath)
+      val flipAt = 600.min(bytes.length - 1)
+      bytes(flipAt) = (bytes(flipAt) ^ 0x01).toByte
+      Files.write(entryPath, bytes): Unit
+
+      FileUtils.deleteDirectory(projectPaths.targetDir)
+      assert(!Files.exists(classFile), "wipe should have removed local classes")
+
+      // The per-project pull work runs inside an ExecutorService task (RemoteCache.Pull.run), so a thrown exception surfaces wrapped in an
+      // ExecutionException when `futures.forEach { f => f.get() }` reports it — same shape as the pre-existing "file vanished mid-digest-walk" throw
+      // right next to this code, not a clean Left(_). Matches this codebase's own established idiom for asserting on it (see e.g. KspBasicIT).
+      val ex = intercept[Throwable](RemoteCache.Pull(projects = Array.empty, unsafeSeedRef = None).run(started))
+      val msg = Option(ex.getMessage).getOrElse("") + Option(ex.getCause).map(_.getMessage).getOrElse("")
+      assert(msg.toLowerCase.contains("corrupt"), s"failure should name the reason: $msg")
+
+      // The whole point: no half-written, wrong, or misplaced files land locally just because the archive was corrupt.
+      assert(!Files.exists(classFile), "a failed pull must not have written anything, correct or not, under the expected path")
+      assert(!Files.isDirectory(projectPaths.classes) || !Files.list(projectPaths.classes).findAny().isPresent, "a failed pull must leave classes/ empty")
+      succeed
+    } finally FileUtils.deleteDirectory(cacheDir)
+  }
 }

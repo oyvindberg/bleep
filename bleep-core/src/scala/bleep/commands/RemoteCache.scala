@@ -433,8 +433,8 @@ object RemoteCache {
 
   private def cacheKey(prefix: String, crossName: model.CrossProjectName, digest: String): String = {
     val projectKey = crossName.fileSafeValue
-    if (prefix.isEmpty) s"$projectKey/$digest.tar.gz"
-    else s"$prefix/$projectKey/$digest.tar.gz"
+    val key = s"$projectKey/$digest.tar.gz"
+    if (prefix.isEmpty) key else s"$prefix/$key"
   }
 
   /** Cache key for one sourcegen declaration's output, as consumed by `consumer` — a separate namespace from [[cacheKey]]'s per-project classes entries, since

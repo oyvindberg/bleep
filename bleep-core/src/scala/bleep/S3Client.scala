@@ -35,7 +35,7 @@ class S3Client(
   }
 
   /** Download an object. Throws on non-200. */
-  def getObject(key: String): Array[Byte] = {
+  override def getObject(key: String): Array[Byte] = {
     val uri = objectUri(key)
     val request = signedRequest("GET", uri, Array.emptyByteArray)
     val response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray())
@@ -46,7 +46,7 @@ class S3Client(
   }
 
   /** Upload an object. Throws on non-2xx. */
-  def putObject(key: String, content: Array[Byte]): Unit = {
+  override def putObject(key: String, content: Array[Byte]): Unit = {
     val uri = objectUri(key)
     val request = signedRequest("PUT", uri, content)
     val response = httpClient.send(request, HttpResponse.BodyHandlers.ofString())
