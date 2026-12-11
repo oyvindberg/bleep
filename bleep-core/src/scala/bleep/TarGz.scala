@@ -71,15 +71,40 @@ object TarGz {
       var paxPath: Option[String] = None
       while (!done) {
         val bytesRead = readFully(gzIn, headerBuf)
-        if (bytesRead < 512 || isZeroBlock(headerBuf)) {
+        // A short read here is corruption or truncation, never a legitimate end-of-archive signal — conflating the two is exactly the bug this whole
+        // block exists to not repeat (see the end-of-archive branch below for the real fix). `pack` always writes full 512-byte blocks; anything less
+        // means the stream ended somewhere it structurally cannot.
+        if (bytesRead < 512)
+          throw new java.io.IOException(s"corrupt or truncated tar stream: expected a 512-byte header block, got only $bytesRead byte(s)")
+
+        if (isZeroBlock(headerBuf)) {
+          // POSIX tar's real end-of-archive marker is TWO consecutive all-zero 512-byte blocks (`pack` always writes exactly both, nothing after).
+          // A bug fixed here: this used to stop at the FIRST zero block (or even a short read — see above) without ever reading further, so
+          // `GZIPInputStream` never reached its own end-of-stream state and its CRC32+ISIZE trailer — covering every byte of the WHOLE decompressed
+          // payload, every tar header included, not just file content — was never validated. A corrupted archive that still looked structurally
+          // plausible past that point unpacked silently, with `pull` reporting a normal successful hit while serving wrong or missing files. Requiring
+          // the real two-block marker, then explicitly draining whatever's left (forcing that trailer check) and requiring nothing remain, closes it:
+          // any corruption anywhere in the stream — a header field, file content, the marker itself, or the trailer — now throws instead of passing.
+          val secondBlockRead = readFully(gzIn, headerBuf)
+          if (secondBlockRead < 512 || !isZeroBlock(headerBuf))
+            throw new java.io.IOException("corrupt tar stream: end-of-archive marker is a single zero block, not the required two")
+          val leftover = gzIn.readAllBytes()
+          if (leftover.nonEmpty)
+            throw new java.io.IOException(s"corrupt tar stream: ${leftover.length} unexpected byte(s) found after the end-of-archive marker")
           done = true
         } else {
           val typeFlag = headerBuf(156)
           val size = extractOctal(headerBuf, 124, 12)
+          // A corrupted size field could otherwise demand an absurd or negative allocation; nothing legitimate ever exceeds the archive's own
+          // total length, so that's a cheap, always-safe upper bound to reject against before ever allocating.
+          if (size < 0 || size > archive.length)
+            throw new java.io.IOException(s"corrupt tar stream: implausible entry size $size")
 
           if (typeFlag == 'x'.toByte) {
             val data = new Array[Byte](size.toInt)
-            readFully(gzIn, data): Unit
+            val dataRead = readFully(gzIn, data)
+            if (dataRead < data.length)
+              throw new java.io.IOException(s"corrupt or truncated tar stream: PAX header declared ${data.length} byte(s), got only $dataRead")
             val padding = (512 - (size % 512).toInt) % 512
             if (padding > 0) gzIn.skipNBytes(padding)
             paxPath = parsePaxRecords(data).get("path")
@@ -92,7 +117,9 @@ object TarGz {
 
             if (name.nonEmpty && size >= 0) {
               val content = new Array[Byte](size.toInt)
-              readFully(gzIn, content): Unit
+              val contentRead = readFully(gzIn, content)
+              if (contentRead < content.length)
+                throw new java.io.IOException(s"corrupt or truncated tar stream: entry '$name' declared ${content.length} byte(s), got only $contentRead")
 
               // Skip padding to 512-byte boundary
               val padding = (512 - (size % 512).toInt) % 512

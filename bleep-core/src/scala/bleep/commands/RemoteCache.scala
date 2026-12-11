@@ -431,15 +431,9 @@ object RemoteCache {
     }
   }
 
-  /** Bumped when the stored/wire format of a cache entry changes incompatibly — see [[CacheStore]]'s class doc comment for the current bump (the checksum
-    * prefix `getObject`/`putObject` added). A new version gets its own key namespace rather than a migration: entries under an old version are simply never
-    * looked up again, orphaned instead of misread as "corrupted" by a reader that no longer understands their format.
-    */
-  private val CacheFormatVersion = "v2"
-
   private def cacheKey(prefix: String, crossName: model.CrossProjectName, digest: String): String = {
     val projectKey = crossName.fileSafeValue
-    val key = s"$CacheFormatVersion/$projectKey/$digest.tar.gz"
+    val key = s"$projectKey/$digest.tar.gz"
     if (prefix.isEmpty) key else s"$prefix/$key"
   }
 
@@ -447,7 +441,7 @@ object RemoteCache {
     * one declaration's output may be worth caching independently of (and long before) any particular consumer's own classes digest resolves.
     */
   private def sourcegenCacheKey(prefix: String, consumer: model.CrossProjectName, main: String, digest: String): String = {
-    val key = s"$CacheFormatVersion/sourcegen/${consumer.fileSafeValue}/$main/$digest.tar.gz"
+    val key = s"sourcegen/${consumer.fileSafeValue}/$main/$digest.tar.gz"
     if (prefix.isEmpty) key else s"$prefix/$key"
   }
 
