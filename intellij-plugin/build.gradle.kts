@@ -50,6 +50,12 @@ intellijPlatform {
         name = providers.gradleProperty("pluginName")
         version = providers.gradleProperty("pluginVersion")
 
+        changeNotes = """
+            Initial release: bleep.yaml detection with automatic import on first open,
+            a project selector and tool window for configuring BSP import, automatic
+            bleep binary download, and JSON Schema support for bleep.yaml.
+        """.trimIndent()
+
         ideaVersion {
             sinceBuild = "263"
             untilBuild = provider { null }
