@@ -30,11 +30,20 @@ class BleepSlf4jServiceProvider extends SLF4JServiceProvider {
 
 /** Libraries ask for their loggers early, often in static initialisers, so `target` is asked per call. That way a logger handed out before
   * [[Slf4jBridge.install]] still follows the latest install, e.g. into the file-only logger in TUI mode.
+  *
+  * `target()` returning a non-empty [[Logger]] doesn't guarantee that logger's underlying resource is still open: parallel `IntegrationTestHarness`-based tests
+  * each call [[Slf4jBridge.install]] independently and share this one process-global target by design, so a logger installed by a test that has since finished
+  * (and closed its own file writer) can still be the one a DIFFERENT, still-running test's background work (e.g. plexus-archiver, logging mid-extraction) reads
+  * back. [[Slf4jBridge.installed]] only guards the case where nothing is installed at all; it cannot guard this one, since there's no way to know a logger's
+  * resource is closed without trying to use it. Every actual use below is wrapped accordingly: a library's own logging must never be allowed to crash the
+  * operation that triggered it, the same principle [[Slf4jBridge.installed]]'s own fallback exists for.
   */
 final class BleepSlf4jLogger(loggerName: String, target: () => Logger) extends LegacyAbstractLogger {
   name = loggerName
 
-  private def enabled(level: LogLevel): Boolean = target().minLogLevel <= level
+  private def enabled(level: LogLevel): Boolean =
+    try target().minLogLevel <= level
+    catch { case e: Exception => BleepSlf4jLogger.warnOnceLoggingFailed(e); false }
 
   override def isTraceEnabled: Boolean = enabled(LogLevel.debug)
   override def isDebugEnabled: Boolean = enabled(LogLevel.debug)
@@ -50,18 +59,33 @@ final class BleepSlf4jLogger(loggerName: String, target: () => Logger) extends L
       messagePattern: String,
       arguments: Array[AnyRef],
       throwable: Throwable
-  ): Unit = {
-    val logLevel = level match {
-      case Level.ERROR => LogLevel.error
-      case Level.WARN  => LogLevel.warn
-      case Level.INFO  => LogLevel.info
-      case Level.DEBUG => LogLevel.debug
-      case Level.TRACE => LogLevel.debug
-    }
-    val logger = target()
-    val withMarker = if (marker == null) logger else logger.withContext("marker", marker.getName)
-    val message = MessageFormatter.basicArrayFormat(messagePattern, arguments)
-    val metadata = new Metadata(Instant.now, logLevel, Line(-1), File(loggerName), Enclosing("slf4j"))
-    withMarker(message, Option(throwable), metadata)
-  }
+  ): Unit =
+    try {
+      val logLevel = level match {
+        case Level.ERROR => LogLevel.error
+        case Level.WARN  => LogLevel.warn
+        case Level.INFO  => LogLevel.info
+        case Level.DEBUG => LogLevel.debug
+        case Level.TRACE => LogLevel.debug
+      }
+      val logger = target()
+      val withMarker = if (marker == null) logger else logger.withContext("marker", marker.getName)
+      val message = MessageFormatter.basicArrayFormat(messagePattern, arguments)
+      val metadata = new Metadata(Instant.now, logLevel, Line(-1), File(loggerName), Enclosing("slf4j"))
+      withMarker(message, Option(throwable), metadata)
+    } catch { case e: Exception => BleepSlf4jLogger.warnOnceLoggingFailed(e) }
+}
+
+object BleepSlf4jLogger {
+  private val warnedOnce = new java.util.concurrent.atomic.AtomicBoolean(false)
+
+  /** One warning for the lifetime of this logger instance's class, not per call: the failure this guards (see the class doc comment) is expected to recur at
+    * the same rate logging itself does, and spamming stderr for every discarded line would be worse than the problem it's protecting against.
+    */
+  private def warnOnceLoggingFailed(e: Exception): Unit =
+    if (warnedOnce.compareAndSet(false, true))
+      System.err.println(
+        s"[bleep] warning: a library's SLF4J log line failed to write and was discarded (${e.getClass.getSimpleName}: ${e.getMessage}). " +
+          "Expected if this races a finished test's closed logger under parallel test execution; a persistent recurrence outside that means the installed logger itself is broken."
+      )
 }
