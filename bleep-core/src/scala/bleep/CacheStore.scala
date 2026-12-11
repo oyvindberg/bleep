@@ -11,9 +11,9 @@ import java.nio.file.{Files, Path, StandardCopyOption}
   *
   * The cache key is a digest of a project's INPUTS (source content, config, transitive dependency digests — see `commands.RemoteCache`'s class doc), never of
   * the bytes actually sitting at that key. Integrity of the stored bytes themselves is `TarGz`'s job, not this layer's: `GZIPInputStream`'s own CRC32+ISIZE
-  * trailer, read in full on every unpack, covers every byte of the whole decompressed archive — every tar header included, not just file content — so a
-  * second checksum wrapped around whole archives here would be redundant. See `TarGz.unpack`'s own doc comment for why that trailer check used to be
-  * skippable (and isn't anymore).
+  * trailer, read in full on every unpack, covers every byte of the whole decompressed archive — every tar header included, not just file content — so a second
+  * checksum wrapped around whole archives here would be redundant. See `TarGz.unpack`'s own doc comment for why that trailer check used to be skippable (and
+  * isn't anymore).
   */
 trait CacheStore {
 
