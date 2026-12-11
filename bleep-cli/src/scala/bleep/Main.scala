@@ -1599,15 +1599,24 @@ object Main {
 
         val buildLoader = BuildLoader.find(cwd)
         val config = BleepConfigOps.loadOrDefault(userPaths).orThrow
+        val buildPaths = BuildPaths(cwd, buildLoader, model.BuildVariant.Normal)
 
         // Use storing logger during version check + bootstrap. Real logger created after decline parsing.
         val storingLogger = bleepLoggers.silent
 
         val exitCode = maybeRunWithDifferentVersion(_args, storingLogger, buildLoader, preOpts.dev)
 
-        exitCode.andThen {
-          val buildPaths = BuildPaths(cwd, buildLoader, model.BuildVariant.Normal)
-
+        if (exitCode != ExitCode.Success) {
+          // A failure here (e.g. a malformed bleep.yaml — see #742) was logged to `storingLogger`, not a real one: no real logger exists
+          // yet at this point, by design (`preOpts`/`restArgs` aren't parsed until below, and the real logger's construction depends on
+          // them). The ONLY other place that calls `replayStoredMessages` is the bootstrap-failure branch below, which this `exitCode` never
+          // reaches when it's a failure — `ExitCode.andThen` used to skip that whole block outright, so the one message explaining the
+          // failure was built correctly and then never printed anywhere. Replay it here instead, exactly the same way, before returning.
+          bleepLoggers.stdoutAndFileLogging(config, preOpts.toLoggingOpts, buildPaths).use { logger =>
+            replayStoredMessages(storingLogger, logger)
+          }
+          exitCode
+        } else {
           buildLoader match {
             case noBuild: BuildLoader.NonExisting =>
               // No-build path: create logger from pre-parsed opts (noBuildOpts commands capture logger at construction)
